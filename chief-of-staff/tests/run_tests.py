@@ -29,6 +29,13 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="chief-test-"))
         self.addCleanup(shutil.rmtree, self.home)
+        user_home = self.home / "user-home"
+        user_home.mkdir()
+        # 모든 자식 프로세스가 개발자의 사용량 캐시·로그인·설정 환경을 물려받지 않는다.
+        isolated = mock.patch.dict(os.environ, {"HOME": str(user_home), "PATH": os.defpath,
+                                              "TMPDIR": tempfile.gettempdir()}, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
 
     def task(self, tid, result=None, project="acme-web", kind="run", **head):
         folder = self.home / "tasks" / tid
@@ -802,6 +809,28 @@ class RouteBalance(Base):
         self.assertIn("사용량: usage.py 자동 읽기", out)
         self.assertEqual(run.call_args.args[0], [sys.executable, "-I", str(SKILL / "scripts/usage.py")])
 
+    def test_automatic_usage_runs_only_the_fake_sibling_in_an_empty_home(self):
+        scripts = self.home / "scripts"
+        scripts.mkdir()
+        route_script = scripts / "route.py"
+        shutil.copyfile(SKILL / "scripts/route.py", route_script)
+        fixed = {"claude": TIGHT, "codex": SPARE, "mem_free_pct": 60,
+                 "cli": {"claude": True, "codex": True}}
+        (scripts / "usage.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            "Path(__file__).with_name('called').write_text('fake usage only')\n"
+            f"print(json.dumps({fixed!r}))\n", "utf-8")
+        # --usage를 생략하는 실제 프로세스 시험은 복사한 route와 가짜 usage만 쓴다.
+        proc = subprocess.run([sys.executable, "-I", str(route_script), "--home", str(self.home),
+                               "--kind", "scout", "--level", "high", "--json"],
+                              capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((scripts / "called").read_text(), "fake usage only")
+        data = json.loads(proc.stdout)
+        self.assertEqual((data["provider"], data["effort"], data["usage_source"]),
+                         ("codex", "high", "usage.py 자동 읽기"))
+        self.assertEqual(list(Path(os.environ["HOME"]).iterdir()), [])
+
     def test_auto_usage_failure_is_loud_and_conservative(self):
         failures = [subprocess.CompletedProcess([], 1, "", ""), subprocess.CompletedProcess([], 0, "broken", ""),
                     subprocess.CompletedProcess([], 0, "[]", ""), subprocess.CompletedProcess([], 0, '{"cli": []}', ""),
@@ -832,14 +861,14 @@ class RouteBalance(Base):
 
 
 class RouteCli(Base):
-    def run_route(self, *args, usage_=None, stdin=None):
+    def run_route(self, *args, usage_=None, stdin=None, cwd=None):
         if usage_ is None and "--usage" not in args:
             usage_ = {"claude": OK, "codex": OK}
         if usage_ is not None:
             (self.home / "usage.json").write_text(json.dumps(usage_), "utf-8")
             args = (*args, "--usage", str(self.home / "usage.json"))
         return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), *args],
-                              capture_output=True, text=True, encoding="utf-8", input=stdin, timeout=30)
+                              capture_output=True, text=True, encoding="utf-8", input=stdin, timeout=30, cwd=cwd)
 
     def args_line(self, *args):
         return re.search(r"^띄울 때 붙일 인자: (.*)$", self.run_route(*args).stdout, re.M)[1]
@@ -962,8 +991,10 @@ class RouteCli(Base):
     def test_task_id_becomes_a_real_path_and_bad_ids_stop(self):
         self.assertTrue(self.args_line("--kind", "ship", "--level", "mid", "--without", "claude", "--task", "pay-fix")
                         .endswith(f"--approve-for-me --add-dir {self.home}/tasks/pay-fix/out"))
-        rel = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", "state", "--kind", "scout", "--level", "low",
-                              "--without", "claude", "--task", "t1"], capture_output=True, text=True, encoding="utf-8", cwd=self.home)
+        rel = self.run_route("--home", "state", "--kind", "scout", "--level", "low",
+                             "--without", "claude", "--task", "t1", cwd=self.home)
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertNotIn("사용량을 읽지 못함", rel.stdout)
         self.assertIn(f"-C {os.path.realpath(self.home)}/state/tasks/t1/out", rel.stdout)   # 상대 경로로 줘도 절대 경로로 낸다
         for bad in ("../x", "a b", "A", "-x", ""):
             proc = self.run_route("--kind", "ship", "--level", "mid", "--task", bad)
