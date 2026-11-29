@@ -14,7 +14,9 @@ from pathlib import Path
 
 RESULTS = ("done", "needs-decision", "needs-human", "blocked", "failed")
 KINDS = ("ship", "run", "scout")
-KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "DECISION", "HUMAN", "FOLLOWUPS")
+KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "AFTER", "DECISION", "HUMAN", "FOLLOWUPS")
+AUTO_HEAD = "## 묻지 않고 하는 것"   # projects.md의 표. 없거나 비어 있으면 모두 묻는다
+AUTO_WORDS = ("merge", "deploy")
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
 DONE_SHOWN = 10
@@ -65,6 +67,53 @@ def read_focus(text, today, warn):
         else:
             warn.append(f"focus.md {number}번째 줄을 읽지 못함: {short(line, 60)}")
     return order, deadlines
+
+
+def cells(line):
+    """표의 한 줄 → 칸들. `\\|`는 칸 안의 글자다."""
+    parts = re.split(r"(?<!\\)\|", line.strip())
+    return [c.replace("\\|", "|").strip() for c in parts[1:-1]]
+
+
+def read_auto(text, warn):
+    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "test", "rollback"}}.
+    읽지 못한 줄과 두 번 나온 이름은 꺼진 것으로 본다."""
+    rows, head, inside, seen = {}, None, False, set()
+    for line in (text or "").splitlines():
+        if line.startswith("#"):
+            inside, head = line.strip() == AUTO_HEAD, None
+            continue
+        if not inside or not line.strip().startswith("|"):
+            continue
+        row = cells(line)
+        if head is None:
+            head = row
+            continue
+        if all(re.fullmatch(r":?-+:?", c) for c in row):
+            continue
+        item = dict(zip(head, row))
+        name, since = item.get("이름", ""), item.get("켠 날", "")
+        allow = [w for w in re.split(r"[,·\s]+", item.get("하는 것", "")) if w]
+        try:
+            datetime.date.fromisoformat(since)
+            good = bool(name) and bool(allow) and all(w in AUTO_WORDS for w in allow)
+        except ValueError:
+            good = False
+        if name in seen:
+            rows.pop(name, None)
+            warn.append(f"projects.md: 묻지 않고 하는 것에 '{short(name, 40)}'이(가) 두 번 있음. 꺼진 것으로 본다")
+        elif not good:
+            warn.append(f"projects.md: 묻지 않고 하는 것의 '{short(name, 40) or '?'}' 줄을 읽지 못함. 꺼진 것으로 본다")
+        else:
+            rows[name] = {"since": since, "allow": allow, "test": item.get("배포 뒤 시험", ""),
+                          "rollback": item.get("되돌리기", "")}
+        seen.add(name)
+    return rows
+
+
+def rule_written(decisions, since):
+    """켠 날의 사용자 규칙이 decisions.md에 있는가. 그 날짜와 '규칙'이 한 줄에 있어야 한다."""
+    return any(since in line and "규칙" in line for line in (decisions or "").splitlines())
 
 
 def read_brief(text):
@@ -186,6 +235,10 @@ def board(home, today):
     out = [f"상태 폴더: {home} · 오늘 {today}"]
     if order:
         out.append("우선순위: " + " > ".join(order))
+    decisions = read(home / "decisions.md")
+    for name, rule in read_auto(read(home / "projects.md"), warn).items():
+        noted = "" if rule_written(decisions, rule["since"]) else ", decisions.md에 그 날의 규칙이 없어 꺼진 것으로 본다"
+        out.append(f"묻지 않고: {short(name, 40)} {'·'.join(rule['allow'])} ({rule['since']} 켬{noted})")
     out.append(f"== 지금 볼 것 ({len(top)})")
     out += [f"  {n}. {line_of(i)}" for n, i in enumerate(top, 1)] or ["  없음"]
     rest = [(name, sum(all(i is not t for t in top) for i in items)) for name, items in groups.items()]
