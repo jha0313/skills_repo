@@ -1146,10 +1146,11 @@ class Usage(Base):
     def test_cli_feeds_route(self):
         (self.home / "screen.txt").write_text(SCREEN, "utf-8")
         self.rollout("a", ("2026-01-10T02:00:00Z", self.week(3, 120)))
-        proc = self.run_usage("--claude-screen", str(self.home / "screen.txt"), "--codex-home", str(self.home), "--now", NOW.isoformat())
+        proc = self.run_usage("--claude-screen", str(self.home / "screen.txt"), "--codex-home", str(self.home), "--now", NOW.isoformat(),
+                              "--claude-json", str(self.home / "none.json"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
-        self.assertEqual(set(data), {"at", "cli", "claude", "fable", "codex", "mem_free_pct", "notes"})
+        self.assertEqual(set(data), {"at", "cli", "claude", "claude_5h", "fable", "codex", "resets", "mem_free_pct", "notes"})
         self.assertEqual((data["claude"]["used"], data["fable"]["used"], data["codex"]["used"], data["notes"]), (61.0, 8.0, 3.0, []))
         data["cli"] = {"claude": True, "codex": True}   # 시험하는 기계에 CLI가 있든 없든 같은 답
         r = route.decide("ship", "mid", data)
@@ -1157,10 +1158,12 @@ class Usage(Base):
 
     def test_cli_without_any_source_gives_nulls_and_fixed_words(self):
         """astra 리뷰: 오류 원문과 경로를 notes에 옮기던 일."""
-        proc = self.run_usage("--codex-home", str(self.home / "none"), "--claude-screen", str(self.home / "none.txt"))
+        proc = self.run_usage("--codex-home", str(self.home / "none"), "--claude-screen", str(self.home / "none.txt"),
+                              "--claude-json", str(self.home / "none.json"))
         data = json.loads(proc.stdout)
         self.assertEqual((data["claude"], data["fable"], data["codex"]), (None, None, None))
-        self.assertEqual(data["notes"], ["screen-unreadable", "claude-weekly-not-on-screen", "fable-weekly-not-on-screen", "codex-no-sessions"])
+        self.assertEqual(data["notes"], ["screen-unreadable", "claude-weekly-not-on-screen", "fable-weekly-not-on-screen", "claude-cache-missing",
+                                         "codex-no-sessions"])
         self.assertNotIn(str(self.home), proc.stdout)
 
     def test_herdr_failure_is_a_fixed_word(self):
@@ -1174,6 +1177,174 @@ class Usage(Base):
         data = json.loads(proc.stdout)
         self.assertEqual(data["notes"][0], "herdr-read-failed-exit-3")
         self.assertNotIn("someone", proc.stdout)
+
+
+ACCOUNT = "acct-1234"
+
+
+class UsageCache(Base):
+    """Claude Code가 받아 둔 사용량(~/.claude.json)과 사람이 읽는 한 줄."""
+
+    def config(self, fetched_h_ago=2.0, account=ACCOUNT, week=66, fable=59, five=None, resets=None, reset_h=70, **more):
+        ms = lambda hours: int((NOW.timestamp() - hours * 3600) * 1000)  # noqa: E731
+        at = lambda hours: (NOW + dt.timedelta(hours=hours)).isoformat()  # noqa: E731
+        util = {"five_hour": five, "seven_day": None if week is None else {"utilization": week, "resets_at": at(reset_h), "used_dollars": 7},
+                "limits": [{"kind": "weekly_all", "percent": week, "resets_at": at(reset_h), "scope": None},
+                           {"kind": "weekly_scoped", "percent": fable, "resets_at": at(reset_h), "scope": {"model": {"display_name": "Fable"}}}],
+                "spend": {"limit": {"amount_minor": 14000}}, "extra_usage": {"monthly_limit": 14000}}
+        data = {"oauthAccount": {"accountUuid": ACCOUNT},
+                "cachedUsageUtilization": {"fetchedAtMs": ms(fetched_h_ago), "accountUuid": account, "utilization": util}, **more}
+        if resets is not None:
+            holds, checked_h_ago, valid_h = resets
+            data["unusedLimitResetStatusCache"] = {"accountUuid": ACCOUNT, "holdsUnusedReset": holds,
+                                                   "checkedAt": ms(checked_h_ago), "validUntil": ms(-valid_h)}
+        path = self.home / "claude.json"
+        path.write_text(json.dumps(data), "utf-8")
+        return path
+
+    def cache(self, path=None):
+        return usage.read_claude_cache(path or self.home / "claude.json", NOW)
+
+    def test_cache_gives_weekly_fable_and_age(self):
+        self.config(five={"utilization": 12, "resets_at": (NOW + dt.timedelta(hours=3.5)).isoformat()})
+        got, why = self.cache()
+        self.assertIsNone(why)
+        self.assertEqual((got["claude"]["used"], got["claude"]["reset_h"], got["claude"]["age_h"], got["claude"]["from"]),
+                         (66.0, 70.0, 2.0, "Claude Code 사용량 캐시"))
+        self.assertEqual((got["fable"]["used"], got["five_hour"]["used"], got["five_hour"]["reset_h"], got["five_hour"]["window_h"]),
+                         (59.0, 12.0, 3.5, 5))
+        self.assertNotIn("dollars", json.dumps(got))   # 금액·계정은 옮기지 않는다
+        self.assertNotIn(ACCOUNT, json.dumps(got))
+
+    def test_cache_that_cannot_be_trusted_is_unknown(self):
+        self.assertEqual(self.cache(self.home / "none.json"), (None, "claude-cache-missing"))
+        (self.home / "bad.json").write_text("{", "utf-8")
+        self.assertEqual(self.cache(self.home / "bad.json"), (None, "claude-cache-unreadable"))
+        self.config(account="someone-else")
+        self.assertEqual(self.cache(), (None, "claude-cache-other-account"))   # 계정을 바꾼 뒤의 옛 값
+        self.config(fetched_h_ago=-1)
+        self.assertEqual(self.cache(), (None, "claude-cache-from-the-future"))
+        self.config(fetched_h_ago=80, reset_h=-10)                                # 받은 뒤에 주간 창이 새로 열렸다
+        got, why = self.cache()
+        self.assertEqual((got["claude"], got["fable"], why), (None, None, "claude-cache-window-reset-since-fetch"))
+        self.config(week=None)
+        self.assertEqual((self.cache()[0]["claude"], self.cache()[1]), (None, "claude-cache-no-weekly"))
+
+    def test_resets_only_from_a_valid_status_cache(self):
+        self.config()
+        self.assertEqual(usage.claude_resets(self.home / "claude.json", NOW), {"holds": None, "count": None, "why": "claude-resets-not-cached"})
+        self.config(resets=(True, 5, 40))
+        self.assertEqual(usage.claude_resets(self.home / "claude.json", NOW), {"holds": True, "count": None, "checked_h": 5.0, "why": None})
+        self.config(resets=(False, 1, 70))
+        self.assertEqual(usage.claude_resets(self.home / "claude.json", NOW)["holds"], False)
+        for checked, valid in ((80, 10), (5, -1)):                                # 사흘 넘게 묵었거나 유효 기한이 지났다
+            self.config(resets=(True, checked, valid))
+            self.assertEqual(usage.claude_resets(self.home / "claude.json", NOW)["why"], "claude-resets-stale", (checked, valid))
+
+    def run_usage(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/usage.py"), "--now", NOW.isoformat(),
+                               "--codex-home", str(self.home), *args], capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def test_cache_beats_the_status_line_and_the_usage_screen_beats_the_cache(self):
+        """2026-11-29: 상태 줄 스크립트가 공식 값을 못 읽고 사흘 전 34%를 그리는 동안 실제는 66%였다."""
+        self.config()
+        (self.home / "status.txt").write_text("Opus | 10% | 5h -- | 7d 34% (2d18h)\n", "utf-8")
+        data = json.loads(self.run_usage("--claude-json", str(self.home / "claude.json"), "--claude-screen", str(self.home / "status.txt")).stdout)
+        self.assertEqual((data["claude"]["used"], data["fable"]["used"]), (66.0, 59.0))
+        (self.home / "screen.txt").write_text(SCREEN, "utf-8")
+        data = json.loads(self.run_usage("--claude-json", str(self.home / "claude.json"), "--claude-screen", str(self.home / "screen.txt")).stdout)
+        self.assertEqual((data["claude"]["from"], data["fable"]["used"]), ("/usage 화면", 8.0))
+        data = json.loads(self.run_usage("--claude-json", str(self.home / "none.json"), "--claude-screen", str(self.home / "status.txt")).stdout)
+        self.assertEqual(data["claude"]["from"], "상태 줄")   # 캐시가 없을 때만 상태 줄
+
+    def test_line_shows_values_ages_and_resets(self):
+        self.config(resets=(True, 5, 40))
+        Usage.rollout(self, "a", ("2026-01-10T00:00:00Z", Usage.week(self, 31, 73.5)))
+        proc = self.run_usage("--claude-json", str(self.home / "claude.json"), "--line")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(),
+                         "Claude 주간 66% 씀 · 34% 남음 · 리셋 2일 22시간 뒤 · Fable" " 59% · 2시간 전 값"   # 이어 쓰면 모델 판 이름 검사에 걸린다
+                         " | Codex 주간 31% 씀 · 69% 남음 · 리셋 3일 1시간 뒤 · 3시간 전 값"
+                         " | 리셋권 Claude 있음(장 수·채워지는 때 모름, 5시간 전 확인) · Codex 모름(--refresh 때만 읽음) (잰 시각 12:00)")
+
+    def test_line_says_unknown_with_a_reason_instead_of_guessing(self):
+        proc = self.run_usage("--claude-json", str(self.home / "none.json"), "--line")
+        self.assertEqual(proc.stdout.strip(),
+                         "Claude 주간 모름(Claude Code 사용량 캐시 없음) | Codex 주간 모름(Codex 세션 기록 없음)"
+                         " | 리셋권 Claude 모름(사용자가 Settings > Usage에서 확인) · Codex 모름(--refresh 때만 읽음) (잰 시각 12:00)")
+        self.assertNotIn(str(self.home), proc.stdout)
+        self.config(five={"utilization": 12, "resets_at": (NOW + dt.timedelta(minutes=45)).isoformat()}, resets=(False, 1, 70))
+        line = self.run_usage("--claude-json", str(self.home / "claude.json"), "--line").stdout
+        self.assertIn("Claude 5시간 12% 씀 · 리셋 45분 뒤 | Claude 주간 66% 씀", line)
+        self.assertIn("리셋권 Claude 없음(1시간 전 확인)", line)
+
+    def fakes(self, claude_exit=0, codex_reply=None):
+        """가짜 claude(-p /usage를 받으면 캐시를 새 값으로 쓴다)와 codex(app-server)."""
+        bin_ = self.home / "bin"
+        bin_.mkdir(exist_ok=True)
+        fresh = json.loads((self.home / "claude.json").read_text("utf-8"))
+        fresh["cachedUsageUtilization"]["fetchedAtMs"] = int(NOW.timestamp() * 1000)
+        fresh["cachedUsageUtilization"]["utilization"]["seven_day"]["utilization"] = 79
+        (self.home / "fresh.json").write_text(json.dumps(fresh), "utf-8")
+        (bin_ / "claude").write_text(f"#!/bin/sh\necho \"$@\" >> '{self.home}/claude.calls'\npwd >> '{self.home}/claude.calls'\n"
+                                     f"cp '{self.home}/fresh.json' '{self.home}/claude.json'\nexit {claude_exit}\n", "utf-8")
+        reply = codex_reply if codex_reply is not None else {
+            "accountId": "acct-9", "rateLimits": None,
+            "rateLimitsByLimitId": {"codex": {"limitId": "codex", "primary": {"usedPercent": 35, "windowDurationMins": 10080,
+                                                                              "resetsAt": int(NOW.timestamp() + 50 * 3600)}, "secondary": None,
+                                              "credits": {"balance": "123"}}},
+            "rateLimitResetCredits": {"availableCount": 2, "credits": [
+                {"id": "RateLimitResetCredit_x", "status": "available", "expiresAt": int(NOW.timestamp() + 29 * 3600), "description": "grant-words"},
+                {"id": "RateLimitResetCredit_y", "status": "available", "expiresAt": int(NOW.timestamp() + 60 * 3600)},
+                {"id": "RateLimitResetCredit_z", "status": "used", "expiresAt": int(NOW.timestamp() + 1 * 3600)}]}}
+        (bin_ / "codex").write_text("#!/usr/bin/env python3\nimport json, sys\n"
+                                    "for line in sys.stdin:\n    m = json.loads(line)\n"
+                                    "    if m.get('id') == 1: print(json.dumps({'id': 1, 'result': {}}), flush=True)\n"
+                                    f"    if m.get('id') == 2: print(json.dumps({{'id': 2, 'result': {reply!r}}}), flush=True)\n", "utf-8")
+        for name in ("claude", "codex"):
+            (bin_ / name).chmod(0o755)
+        return {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "ANTHROPIC_API_KEY": "sk-should-not-reach"}
+
+    def run_env(self, env, *args):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/usage.py"), "--now", NOW.isoformat(), "--codex-home", str(self.home),
+                               "--claude-json", str(self.home / "claude.json"), *args], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+
+    def test_refresh_asks_both_clis_for_the_value_now(self):
+        self.config(fetched_h_ago=2)
+        env = self.fakes()
+        data = json.loads(self.run_env(env, "--refresh", "5").stdout)
+        self.assertEqual((data["claude"]["used"], data["claude"]["age_h"]), (79.0, 0.0))
+        calls = (self.home / "claude.calls").read_text().splitlines()
+        self.assertEqual(calls[0], "-p /usage")              # 모델을 부르지 않는 명령 하나뿐
+        self.assertNotEqual(calls[1], os.getcwd())          # 빈 임시 폴더에서 돈다
+        self.assertEqual((data["codex"]["used"], data["codex"]["reset_h"], data["codex"]["age_h"], data["codex"]["from"]), (35.0, 50.0, 0.0, "codex app-server"))
+        self.assertEqual(data["resets"]["codex"], {"holds": True, "count": 2, "first_expires_h": 29.0, "why": None})
+        for secret in ("acct-9", "RateLimitResetCredit", "123", "grant-words"):
+            self.assertNotIn(secret, json.dumps(data))      # 계정·잔액·리셋권 id는 옮기지 않는다
+        line = self.run_env(env, "--refresh", "5", "--line").stdout
+        self.assertIn("Codex 2장(채워지는 때 모름, 첫 만료 1일 5시간 뒤)", line)
+
+    def test_refresh_only_when_the_kept_value_is_older(self):
+        self.config(fetched_h_ago=0.05)                      # 3분 전에 받은 값
+        Usage.rollout(self, "a", ("2026-01-10T02:58:00Z", Usage.week(self, 31, 73.5)))
+        env = self.fakes()
+        data = json.loads(self.run_env(env, "--refresh", "5").stdout)
+        self.assertFalse((self.home / "claude.calls").exists())
+        self.assertEqual((data["claude"]["used"], data["codex"]["from"]), (66.0, "Codex 세션 기록"))
+        self.assertEqual(data["resets"]["codex"]["why"], "codex-resets-need-refresh")
+        json.loads(self.run_env(env).stdout)                  # --refresh가 없으면 부르지 않는다
+        self.assertFalse((self.home / "claude.calls").exists())
+
+    def test_refresh_failure_keeps_the_kept_value_and_says_so(self):
+        self.config(fetched_h_ago=2)
+        Usage.rollout(self, "a", ("2026-01-10T00:00:00Z", Usage.week(self, 31, 73.5)))
+        env = self.fakes(claude_exit=1, codex_reply={"rateLimits": None})
+        (self.home / "fresh.json").write_text((self.home / "claude.json").read_text("utf-8"), "utf-8")   # 새 값을 쓰지 못했다
+        data = json.loads(self.run_env(env, "--refresh", "0").stdout)
+        self.assertEqual((data["claude"]["used"], data["claude"]["age_h"], data["codex"]["used"], data["codex"]["age_h"]), (66.0, 2.0, 31.0, 3.0))
+        self.assertIn("claude-refresh-failed", data["notes"])
+        self.assertIn("codex-refresh-failed", data["notes"])
+        self.assertEqual(data["resets"]["codex"]["why"], "codex-refresh-failed")
 
 
 class RoutingDocs(unittest.TestCase):
