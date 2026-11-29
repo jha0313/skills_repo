@@ -9,6 +9,14 @@ Claude: 화면 글에서 두 가지를 찾는다.
   - `/usage` 화면의 `Current week (all models)`·`Current week (Fable)` 막대. Fable 값은 여기에만 있다.
 Codex: `$CODEX_HOME/sessions`(기본 ~/.codex)의 가장 새 세션 기록에 남은 주간 `rate_limits`.
 못 읽은 값은 null이고 까닭은 `notes`에 정해진 낱말로 남긴다. 짐작으로 채우지 않는다.
+Claude Code가 받아 둔 사용량(`~/.claude.json`의 `cachedUsageUtilization`, 받은 시각이 있다)은 화면이 없어도 읽는다.
+  `/usage` 화면 막대 > 이 캐시 > 상태 줄 순서다. 상태 줄 스크립트는 공식 값을 못 읽고 옛 값을 그릴 수 있다(2026-11-29 확인).
+  리셋권은 같은 파일의 `unusedLimitResetStatusCache`(안 쓴 리셋권이 있나)만 읽는다. 장 수와 채워지는 때는 로컬에 없다.
+  usage.py --line   # 사람이 읽는 한 줄
+  usage.py --line --refresh 5   # 받아 둔 값이 5분보다 오래됐으면 지금 값을 받아 온다
+--refresh <분>: `claude -p /usage`(모델을 부르지 않는다. Claude Code가 캐시를 새로 쓴다)와 `codex app-server`의
+  `account/rateLimits/read`(Codex 주간 값과 리셋권 장 수·만료)를 돌린다. 받아 오는 것은 두 CLI가 각자의 로그인으로 하고,
+  API 키 환경 변수는 넘기지 않는다. usage.py는 계정·잔액·리셋권 id를 옮기지 않는다. 리셋권을 쓰는 명령은 부르지 않는다.
 계정 정보, 잔액, 오류 원문은 읽지도 내지도 않는다.
 """
 import argparse
@@ -185,6 +193,214 @@ def read_codex(home, now):
             "age_h": round(max((now - seen).total_seconds(), 0) / 3600, 2), "from": "Codex 세션 기록"}, None
 
 
+def load_config(path):
+    """→ (Claude Code 설정 dict | None, 까닭 | None)."""
+    try:
+        data = json.loads(Path(path).read_text("utf-8"))
+    except FileNotFoundError:
+        return None, "claude-cache-missing"
+    except (OSError, ValueError):
+        return None, "claude-cache-unreadable"
+    return (data, None) if isinstance(data, dict) else (None, "claude-cache-unreadable")
+
+
+def iso_hours(text, now):
+    """ISO 시각 → 지금부터 몇 시간. 못 읽으면 None."""
+    try:
+        when = dt.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return round((when - now).total_seconds() / 3600, 2) if when.tzinfo else None
+
+
+def cached_pool(item, key, now, window_h, age_h):
+    """캐시의 창 하나 → pool. 받은 뒤에 창이 새로 열렸으면 (None, 까닭)."""
+    used = item.get(key) if isinstance(item, dict) else None
+    if isinstance(used, bool) or not isinstance(used, (int, float)) or not 0 <= used <= 100:
+        return None, None
+    left = iso_hours(item.get("resets_at"), now)
+    if left is not None and left <= 0:   # 받은 뒤에 창이 새로 열렸다. 새 창의 값은 본 적이 없다
+        return None, "claude-cache-window-reset-since-fetch"
+    return {"used": float(used), "reset_h": left, "window_h": window_h, "age_h": age_h, "from": "Claude Code 사용량 캐시"}, None
+
+
+def read_claude_cache(path, now):
+    """→ ({claude, fable, five_hour} | None, 까닭 | None). 금액·계정은 옮기지 않는다."""
+    data, why = load_config(path)
+    if data is None:
+        return None, why
+    try:
+        cache = data["cachedUsageUtilization"]
+        util, fetched = cache["utilization"], cache["fetchedAtMs"] / 1000
+        if cache.get("accountUuid") != (data.get("oauthAccount") or {}).get("accountUuid"):
+            return None, "claude-cache-other-account"
+        age = (now.timestamp() - fetched) / 3600
+        if age < -CLOCK_SLACK / 3600:
+            return None, "claude-cache-from-the-future"
+        age = round(max(age, 0), 2)
+        claude, why = cached_pool(util.get("seven_day"), "utilization", now, WEEK_H, age)
+        five, _ = cached_pool(util.get("five_hour"), "utilization", now, 5, age)
+        fable = None
+        for row in util.get("limits") or []:
+            name = (((row.get("scope") or {}).get("model") or {}).get("display_name") or "").lower()
+            if row.get("kind") == "weekly_scoped" and name == "fable":
+                fable, _ = cached_pool(row, "percent", now, WEEK_H, age)
+    except (KeyError, TypeError, AttributeError):
+        return None, "claude-cache-unreadable"
+    return {"claude": claude, "fable": fable, "five_hour": five}, why or (None if claude else "claude-cache-no-weekly")
+
+
+KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY")   # 구독 로그인만 쓰게 넘기지 않는다
+
+
+def plan_env():
+    return {k: v for k, v in os.environ.items() if k not in KEYS}
+
+
+def refresh_claude(config, now, minutes, limit=60):
+    """받아 둔 값이 minutes분보다 오래됐으면 `claude -p /usage`로 새로 받게 한다. → 실패한 까닭 | None."""
+    import tempfile   # --refresh에서만 쓴다
+    cached, _ = read_claude_cache(config, now)
+    if cached and cached["claude"] and cached["claude"]["age_h"] * 60 <= minutes:
+        return None
+    with tempfile.TemporaryDirectory(prefix="usage-") as empty:   # 프로젝트 설정·기록과 섞이지 않게 빈 폴더에서
+        try:
+            proc = subprocess.run(["claude", "-p", "/usage"], cwd=empty, capture_output=True, timeout=limit,
+                                  stdin=subprocess.DEVNULL, env=plan_env())
+        except (OSError, subprocess.SubprocessError):
+            return "claude-refresh-failed"
+    return None if proc.returncode == 0 else "claude-refresh-failed"
+
+
+def codex_live(now, limit=20):
+    """`codex app-server`의 account/rateLimits/read → (주간 값 | None, 리셋권 | None, 까닭 | None)."""
+    import selectors, tempfile, time   # --refresh에서만 쓴다
+    try:
+        proc = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, env=plan_env(), cwd=tempfile.gettempdir())
+    except OSError:
+        return None, None, "codex-refresh-failed"
+    deadline, result = time.monotonic() + limit, None
+    try:
+        send = lambda m: (proc.stdin.write(json.dumps(m) + "\n"), proc.stdin.flush())  # noqa: E731
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "chief-usage", "version": "1"}}})
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        while result is None and time.monotonic() < deadline:
+            if not sel.select(max(deadline - time.monotonic(), 0)):
+                continue
+            raw = proc.stdout.readline()
+            if not raw:
+                break
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if msg.get("id") == 1:
+                send({"method": "initialized"})
+                send({"id": 2, "method": "account/rateLimits/read"})
+            elif msg.get("id") == 2:
+                result = msg.get("result") if isinstance(msg.get("result"), dict) else {}
+    except (OSError, ValueError):
+        pass
+    finally:
+        proc.kill()
+        proc.wait()
+    if not result:
+        return None, None, "codex-refresh-failed"
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    snap = (result.get("rateLimitsByLimitId") or {}).get("codex") or result.get("rateLimits") or {}
+    week = None
+    if snap.get("limitId") in (None, "codex"):
+        for w in (snap.get("primary"), snap.get("secondary")):
+            if isinstance(w, dict) and w.get("windowDurationMins") == WEEK_MIN and num(w.get("usedPercent")) and 0 <= w["usedPercent"] <= 100:
+                left = round((w["resetsAt"] - now.timestamp()) / 3600, 2) if num(w.get("resetsAt")) else None
+                week = {"used": float(w["usedPercent"]), "reset_h": left, "window_h": float(WEEK_H), "age_h": 0.0, "from": "codex app-server"}
+                break
+    resets, credits = None, result.get("rateLimitResetCredits")
+    if isinstance(credits, dict):
+        avail = [c for c in credits.get("credits") or [] if isinstance(c, dict) and c.get("status") == "available"]
+        count = credits["availableCount"] if num(credits.get("availableCount")) else len(avail)
+        ends = [c["expiresAt"] for c in avail if num(c.get("expiresAt"))]
+        resets = {"holds": count > 0, "count": int(count),
+                  "first_expires_h": round((min(ends) - now.timestamp()) / 3600, 2) if ends else None, "why": None}
+    return week, resets, None if week else "codex-refresh-failed"
+
+
+RESET_CACHE_MS = 3 * 86_400_000   # Claude Code도 사흘 넘은 리셋권 확인은 믿지 않는다
+
+
+def claude_resets(path, now):
+    """안 쓴 리셋권이 있나. 장 수(count)는 로컬에 없어 늘 None이다."""
+    data, _ = load_config(path)
+    out = {"holds": None, "count": None, "why": "claude-resets-not-cached"}
+    try:
+        status, ms = data["unusedLimitResetStatusCache"], now.timestamp() * 1000
+        if status["accountUuid"] != (data.get("oauthAccount") or {}).get("accountUuid") or not isinstance(status["holdsUnusedReset"], bool):
+            return out
+        if not (status["checkedAt"] <= ms + CLOCK_SLACK * 1000 and ms - status["checkedAt"] < RESET_CACHE_MS and ms < status["validUntil"]):
+            return {**out, "why": "claude-resets-stale"}
+        return {"holds": status["holdsUnusedReset"], "count": None, "checked_h": round(max(ms - status["checkedAt"], 0) / 3_600_000, 2), "why": None}
+    except (KeyError, TypeError, AttributeError):
+        return out
+
+
+WHY = {"claude-cache-missing": "Claude Code 사용량 캐시 없음", "claude-cache-unreadable": "Claude Code 사용량 캐시를 못 읽음",
+       "claude-cache-other-account": "캐시가 다른 계정 것", "claude-cache-from-the-future": "캐시 시각이 앞날",
+       "claude-cache-window-reset-since-fetch": "캐시를 받은 뒤 주간 창이 새로 열림", "claude-cache-no-weekly": "캐시에 주간 값 없음",
+       "claude-weekly-not-on-screen": "화면에 없음", "codex-no-sessions": "Codex 세션 기록 없음",
+       "codex-no-weekly-limit": "기록에 주간 한도 없음", "codex-window-reset-since-last-seen": "마지막 기록 뒤 주간 창이 새로 열림",
+       "codex-scan-limit": "기록을 다 못 읽음", "codex-refresh-failed": "app-server에서 못 받음"}
+
+
+def span(hours):
+    """시간 → '2일 22시간'·'3시간 20분'·'45분'."""
+    minutes = max(int(hours * 60), 0)
+    d, h, m = minutes // 1440, minutes % 1440 // 60, minutes % 60
+    return f"{d}일 {h}시간" if d else f"{h}시간 {m}분" if h else f"{m}분"
+
+
+def ago(hours):
+    minutes = int(hours * 60)
+    return "방금" if minutes < 1 else f"{minutes}분 전" if minutes < 60 else f"{minutes // 60}시간 전" if minutes < 1440 else f"{minutes // 1440}일 전"
+
+
+def line(data):
+    """JSON 출력 → 사람이 읽는 한 줄. 읽지 못한 값은 모름과 까닭."""
+    def reason(prefix):
+        hit = [WHY[n] for n in data["notes"] if n.startswith(prefix) and n in WHY]
+        return hit[-1] if hit else "모름"
+
+    def weekly(name, pool, prefix, extra=""):
+        if pool is None:
+            return f"{name} 주간 모름({reason(prefix)})"
+        text = f"{name} 주간 {pool['used']:g}% 씀 · {100 - pool['used']:g}% 남음"
+        text += f" · 리셋 {span(pool['reset_h'])} 뒤" if pool.get("reset_h") is not None else " · 리셋 모름"
+        return text + extra + (f" · {ago(pool['age_h'])} 값" if pool.get("age_h") is not None else "")
+
+    parts = []
+    five = data.get("claude_5h")
+    if five:
+        parts.append(f"Claude 5시간 {five['used']:g}% 씀" + (f" · 리셋 {span(five['reset_h'])} 뒤" if five.get("reset_h") is not None else ""))
+    fable = data.get("fable")
+    parts.append(weekly("Claude", data.get("claude"), "claude-", f" · Fable {fable['used']:g}%" if fable else ""))
+    parts.append(weekly("Codex", data.get("codex"), "codex-"))
+    held = data["resets"]["claude"]
+    if held["holds"] is None:
+        claude = "모름(사용자가 Settings > Usage에서 확인)"
+    else:
+        claude = f"있음(장 수·채워지는 때 모름, {ago(held['checked_h'])} 확인)" if held["holds"] else f"없음({ago(held['checked_h'])} 확인)"
+    held = data["resets"]["codex"]
+    if held["count"] is not None:
+        codex = f"{held['count']}장(채워지는 때 모름" + (f", 첫 만료 {span(held['first_expires_h'])} 뒤)" if held.get("first_expires_h") is not None else ")")
+    else:
+        codex = "모름(--refresh 때만 읽음)" if held["why"] == "codex-resets-need-refresh" else "모름(app-server에서 못 받음)"
+    parts.append(f"리셋권 Claude {claude} · Codex {codex}")
+    at = dt.datetime.fromisoformat(data["at"])
+    return " | ".join(parts) + f" (잰 시각 {at:%H:%M})"
+
+
 def mem_free_pct():
     """빈 메모리 %. macOS는 memory_pressure, Linux는 /proc/meminfo."""
     try:
@@ -205,6 +421,10 @@ def main(argv=None):
     source.add_argument("--claude-screen", help="Claude 화면 글 파일(`-`는 표준 입력)")
     parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
     parser.add_argument("--now", help="시험용 현재 시각(ISO 8601)")
+    parser.add_argument("--claude-json", default=str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~", ".claude.json")),
+                        help="Claude Code 설정 파일(받아 둔 사용량을 읽는다)")
+    parser.add_argument("--line", action="store_true", help="JSON 대신 사람이 읽는 한 줄을 낸다")
+    parser.add_argument("--refresh", type=float, metavar="분", help="받아 둔 값이 이보다 오래됐으면 claude -p /usage와 codex app-server로 지금 값을 받는다")
     args = parser.parse_args(argv)
 
     now = dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now()
@@ -225,20 +445,40 @@ def main(argv=None):
         except (OSError, ValueError):
             notes.append("screen-unreadable")
     claude, fable = parse_claude(screen, now)
+    config = Path(args.claude_json).expanduser()
+    if args.refresh is not None:
+        failed = refresh_claude(config, now, args.refresh)
+        if failed:
+            notes.append(failed)
+    cached, why_cache = read_claude_cache(config, now)
+    if cached:   # 상태 줄은 옛 값을 그릴 수 있다. 받은 시각이 있는 캐시를 먼저 쓴다
+        claude = claude if claude and claude["from"] == "/usage 화면" else cached["claude"] or claude
+        fable = fable or cached["fable"]
     if claude is None:
         notes.append("claude-weekly-not-on-screen")
     if fable is None:
         notes.append("fable-weekly-not-on-screen")
+    if claude is None and why_cache:
+        notes.append(why_cache)
     codex, why = read_codex(Path(args.codex_home).expanduser(), now)
+    codex_resets = {"holds": None, "count": None, "why": "codex-resets-need-refresh"}
+    if args.refresh is not None and (codex is None or codex["age_h"] * 60 > args.refresh):
+        live, live_resets, failed = codex_live(now)
+        codex, why = (live, None) if live else (codex, why)
+        codex_resets = live_resets or {**codex_resets, "why": "codex-refresh-failed"}
+        if failed:
+            notes.append(failed)
     if why:
         notes.append(why)
-    print(json.dumps({
+    data = {
         "at": now.isoformat(timespec="seconds"),
         "cli": {"claude": shutil.which("claude") is not None, "codex": shutil.which("codex") is not None},
-        "claude": claude, "fable": fable, "codex": codex,
+        "claude": claude, "claude_5h": cached and cached["five_hour"], "fable": fable, "codex": codex,
+        "resets": {"claude": claude_resets(config, now), "codex": codex_resets},
         "mem_free_pct": mem_free_pct(),
         "notes": notes,
-    }, ensure_ascii=False))
+    }
+    print(line(data) if args.line else json.dumps(data, ensure_ascii=False))
     return 0
 
 
