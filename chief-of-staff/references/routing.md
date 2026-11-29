@@ -80,8 +80,8 @@ high에서 Claude 주간이 보통·남음이고 Fable 주간이 **남음**으�
 
 `usage.py`는 읽기만 한다. 못 읽은 값은 `null`이고 까닭이 `notes`에 낱말로 남는다. `route.py`는 그것을 모름으로 다룬다.
 
-- **Claude 주간**: 세션 화면의 상태 줄에 `| 5h -- | 7d 42% (3d5h)` 칸이 있으면 읽는다. 상태 줄 스크립트가 Claude Code가 주는 `rate_limits` 값을 그 꼴로 찍어야 한다. 없으면 아래 `/usage` 화면에서 읽는다.
-- **Fable 주간**: `/usage` 화면에만 있다. 쉬고 있는 Claude 작업자 세션 하나에 열었다 닫는다. 일하는 세션과 사용자가 직접 쓰는 세션에는 보내지 않는다.
+- **Claude 주간·5시간**: 상태 줄이 남긴 `<상태>/usage-statusline.json`과 Claude Code의 `~/.claude.json` 안 `cachedUsageUtilization` 중 창마다 더 최근 값을 읽는다. 받은 지 60분 넘은 값은 버리고 `notes`에 까닭을 남긴다. `/usage` 화면의 주간 막대는 이들보다 우선하며, 로컬 주간 값이 없으면 화면의 `| 5h -- | 7d 42% (3d5h)` 칸을 읽는다. 파일이 없거나 깨졌으면 다음 출처로 넘어간다. `--line`은 출처·몇 분 전 값인지도 보인다.
+- **Fable 주간**: `/usage` 화면 또는 60분 이내의 사용량 캐시에서 읽는다. 상태 줄 파일에 없는 값을 만들지 않는다. 화면이 필요하면 쉬고 있는 Claude 작업자 세션 하나에 열었다 닫는다. 일하는 세션과 사용자가 직접 쓰는 세션에는 보내지 않는다.
 
   ```bash
   herdr agent prompt <쉬는 세션> "/usage"
@@ -94,6 +94,52 @@ high에서 Claude 주간이 보통·남음이고 Fable 주간이 **남음**으�
 - **빈 메모리**: macOS `memory_pressure`, Linux `/proc/meminfo`.
 
 `usage.json`에는 사용량이 들어 있다. 상태 폴더 밖으로 내보내지 않는다.
+
+### 상태 줄 원본을 파일로 남기기
+
+`usage.py --statusline-file <파일>`로 바꾸거나 `CHIEF_OF_STAFF_USAGE_FILE`을 지정한다(인자 우선). 기본은 `CHIEF_OF_STAFF_HOME` 또는 `~/.chief-of-staff` 아래 `usage-statusline.json`이다. 두 환경 변수에는 절대 경로를 쓴다. `--refresh <분>`은 두 로컬 출처 모두 그보다 오래됐거나 쓸 값이 없을 때만 `claude -p /usage`를 부른다. 갱신 문턱을 60분보다 길게 줘도 60분 넘은 값은 출력에 쓰지 않는다. Codex 갱신 조건은 그대로다. `at`은 받은 시각(epoch 초 또는 시간대가 있는 ISO), `rate_limits`는 받은 원본이다. 파일의 수정 시각으로 사용량의 나이를 짐작하지 않는다.
+
+아래 조각은 상태 줄 Node 스크립트에서 표준 입력을 문자열 `input`으로 읽은 직후, JSON 필드를 바꾸기 **전**에 넣는다. 자동 설치하지 않는다. 표준 모듈만 쓰고, 임시 파일 뒤 rename으로 바꾼다. 30초 이내 재기록과 동시 쓰기를 피하며 파일 권한은 0600이다. 입력·저장 오류는 상태 줄 출력을 막지 않는다. 이 파일은 로컬 사용량이므로 계정을 바꿨으면 이전 파일을 쓰지 말고 새 상태 줄 입력을 받은 뒤 읽는다.
+
+<!-- usage-statusline-snippet -->
+```javascript
+import * as chiefUsageFs from "node:fs";
+import { homedir as chiefUsageHome } from "node:os";
+import { join as chiefUsageJoin, dirname as chiefUsageDir } from "node:path";
+try {
+  const rate_limits = JSON.parse(input).rate_limits;
+  if (rate_limits && typeof rate_limits === "object" && !Array.isArray(rate_limits)) {
+    const file = process.env.CHIEF_OF_STAFF_USAGE_FILE || chiefUsageJoin(
+      process.env.CHIEF_OF_STAFF_HOME || chiefUsageJoin(chiefUsageHome(), ".chief-of-staff"), "usage-statusline.json");
+    const now = Date.now(), temp = `${file}.tmp`;
+    const recent = () => {
+      try { const age = now - chiefUsageFs.statSync(file).mtimeMs; return age >= 0 && age < 30000; }
+      catch { return false; }
+    };
+    if (!recent()) {
+      chiefUsageFs.mkdirSync(chiefUsageDir(file), { recursive: true, mode: 0o700 });
+      let fd, renamed = false;
+      try {
+        // Recover a temporary file left by a process that stopped before rename.
+        try { if (now - chiefUsageFs.statSync(temp).mtimeMs >= 30000) chiefUsageFs.unlinkSync(temp); } catch {}
+        fd = chiefUsageFs.openSync(temp, "wx", 0o600);
+        if (!recent()) {
+          chiefUsageFs.writeFileSync(fd, JSON.stringify({ at: now / 1000, rate_limits }));
+          chiefUsageFs.renameSync(temp, file);
+          renamed = true;
+        }
+      } finally {
+        if (fd !== undefined) {
+          chiefUsageFs.closeSync(fd);
+          if (!renamed) { try { chiefUsageFs.unlinkSync(temp); } catch {} }
+        }
+      }
+    }
+  }
+} catch {}
+```
+
+필드 근거(2026-11-29): 설치된 Claude Code 실행 파일의 상태 줄 입력 생성 코드가 `rate_limits.five_hour`·`seven_day`에 `used_percentage`와 `resets_at`을 넣는 것을 확인했다. 같은 내부 창을 캐시로 옮기는 코드의 `new Date(o.resets_at*1000).toISOString()`에서도 epoch 초를 확인했다. `claude --help`에는 이 JSON 스키마가 없었다. Fable 전용 상태 줄 필드는 미검증이므로 읽지 않는다. 설치 위치는 `command -v claude`로 찾는다. 공개 문서의 진입점은 [status line](https://code.claude.com/docs/en/statusline)이다.
 
 ## 동시에 띄우는 수
 
