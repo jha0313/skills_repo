@@ -7,7 +7,7 @@ python3 -I <스킬>/scripts/usage.py --herdr-agent <Claude 세션 이름> > <상
 python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --level <high|mid|low> --task <id> --workspace <작업 공간> --usage <상태>/usage.json
 ```
 
-출력의 `brief의 model:` 줄을 brief의 `model`에 적고, `띄울 때 붙일 인자:`를 [dispatch.md](dispatch.md#띄우는-방법)의 명령에서 그 자리에 한 번 넣는다. `이유:` 줄은 brief의 `결정 기록`에 옮긴다. 사용량은 작업자를 띄울 때마다 다시 읽는다. 읽은 지 60분 넘게 지난 `usage.json`은 `route.py`가 받지 않는다. `보낼 곳: 없음`이나 `띄워도 되나: 아니오`면 띄우지 않는다. Codex를 쓰지 않는 호스트에서는 `--without codex`를 붙인다. `띄우는 방식: 호스트의 Claude subagent만`이 나오면 Claude CLI가 없다는 뜻이다. herdr 세션으로 띄우지 않는다.
+출력의 `brief의 model:` 줄을 brief의 `model`에 적고, `띄울 때 붙일 인자:`를 [dispatch.md](dispatch.md#띄우는-방법)의 명령에서 그 자리에 한 번 넣는다. `이유:` 줄은 brief의 `결정 기록`에 옮긴다. 사용량은 작업자를 띄울 때마다 다시 읽는다. `--usage`를 생략하면 같은 폴더의 `usage.py`를 자동 실행해 로컬 캐시·기록을 읽는다(네트워크 갱신 없음). 읽은 지 60분 넘게 지난 `usage.json`은 `route.py`가 받지 않는다. `보낼 곳: 없음`이나 `띄워도 되나: 아니오`면 띄우지 않는다. Codex를 쓰지 않는 호스트에서는 `--without codex`를 붙인다. `띄우는 방식: 호스트의 Claude subagent만`이 나오면 Claude CLI가 없다는 뜻이다. herdr 세션으로 띄우지 않는다.
 
 ## 난이도
 
@@ -17,19 +17,40 @@ python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --level <high|mid|l
 | `mid` | 범위가 정해진 구현, 정해진 명령으로 산출물 만들기, 재현되는 문제의 진단 |
 | `low` | 조사·대조·목록 만들기, 기계적 수정(이름 바꾸기·포맷), 같은 일의 반복 |
 
-둘 사이에서 망설여지면 높은 쪽으로 한다. Claude가 만든 것을 독립으로 봐야 하면 `--other-eyes`, 오늘 안에 끝나야 하면 `--urgent`를 붙인다. `--other-eyes`는 scout와 run에만 쓴다. 리뷰는 고치는 일이 아니다.
+둘 사이에서 망설여지면 높은 쪽으로 한다. Claude가 만든 것을 독립으로 봐야 하면 `--other-eyes`, Codex가 만들었으면 `--other-eyes --built-by codex`, 오늘 안에 끝나야 하면 `--urgent`를 붙인다. `--other-eyes`는 scout와 run에만 쓴다. 리뷰는 고치는 일이 아니다.
 
 ## 기본 표
 
-사용량이 보통이거나 모를 때의 값이다. 모델은 별칭으로 적는다. 별칭이 가리키는 판은 호스트가 정한다.
+사용량을 읽었을 때의 공급자별 후보다. 각 칸의 순서는 ship / run / scout다. Claude는 별칭이며, GPT 모델 id는 코드에 넣지 않고 상태 폴더 설정에서 읽는다.
 
-| level | ship | run | scout |
-|---|---|---|---|
-| `high` | fable high | fable high | fable high |
-| `mid` | opus high | opus medium | opus medium |
-| `low` | sonnet medium | sonnet medium | sonnet medium |
+| level | Claude (ship / run / scout) | GPT·Codex (ship / run / scout) |
+|---|---|---|
+| `high` | opus high / opus high / opus high | codex_model high / codex_model high / codex_model high |
+| `mid` | opus high / opus medium / opus medium | codex_model high / codex_model high / codex_model high |
+| `low` | sonnet medium / sonnet medium / sonnet medium | codex_model medium / codex_model medium / codex_model medium |
 
-`--other-eyes`는 level과 상관없이 Codex high다. Codex 모델은 Codex 설정의 기본 모델을 쓴다. 바꾸려면 `<상태>/routing.json`에 `{"codex_model": "<구현용>", "codex_review_model": "<리뷰용>"}`을 둔다. 리뷰도 작업자가 한다. 비서실장이 리뷰 도구를 직접 부르지 않는다.
+high에서 Claude 주간이 보통·남음이고 Fable 주간이 **남음**으로 확인되면 Claude 후보를 fable high로 올린다. Fable이 빠듯·닿음·모름이면 opus를 쓴다. `--not-model <만든 모델의 별칭>`은 고르지 않을 Claude 모델이다. 사용량이 모르는 공급자의 후보는 Claude sonnet medium / GPT 기본 모델 medium으로 낮춘다. 독립 리뷰는 high effort를 유지한다.
+
+`--other-eyes` 리뷰는 만든 공급자와 다른 공급자로만 간다. 기본 작성자는 Claude이며 Codex high를 쓴다. `--built-by codex`면 Claude가 리뷰한다. 다른 공급자를 쓸 수 없으면 띄우지 않는다. 리뷰도 작업자가 한다.
+
+`<상태>/routing.json` 예시(모델 id는 설치한 환경에 맞춰 넣는다):
+
+```json
+{
+  "codex_model": "<구현용 모델 id>",
+  "codex_review_model": "<리뷰용 모델 id>",
+  "levels": {
+    "high": {
+      "claude": {"model": "opus", "effort": "high"},
+      "codex": {"model_key": "codex_review_model", "effort": "high"}
+    },
+    "mid": {"codex": {"model_key": "codex_model", "effort": "high"}},
+    "low": {"codex": {"model_key": "codex_model", "effort": "medium"}}
+  }
+}
+```
+
+`levels`는 선택 사항이다. 생략한 칸은 표의 기본값을 쓴다. 난이도별 `claude.model`은 별칭, `codex.model_key`는 `codex_model` 또는 `codex_review_model`, `effort`는 medium·high다. 위 예시는 high 작업에 리뷰용 GPT 모델을 쓰는 선택이다. high 구현도 기본 모델로 보내려면 해당 model_key를 `codex_model`로 둔다. 두 모델 칸을 생략하거나 null로 두면 Codex 설정의 기본 모델이다. 잘못된 칸이나 후보를 지우는 설정은 오류로 멈춘다.
 
 ## 균형
 
@@ -37,22 +58,23 @@ python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --level <high|mid|l
 
 | 상태 | 뜻 |
 |---|---|
-| 모름 | 읽지 못했다. 초기화 시각이 이미 지난 값이다. 24시간 넘게 묵은 값이다(닿은 값은 초기화 시각이 아직 앞에 있어 같은 창인 것이 확인되면 그대로 쓴다). 보통으로 다룬다 |
+| 모름 | 읽지 못했다. 초기화 시각이 이미 지난 값이다. 24시간 넘게 묵은 값이다(닿은 값은 초기화 시각이 아직 앞에 있어 같은 창인 것이 확인되면 그대로 쓴다). 더 가벼운 후보를 쓰고 출력 첫 줄에 복구 명령을 보인다 |
 | 닿음 | 97% 이상 썼다 |
 | 남음(곧 초기화) | 초기화가 6시간 안이라 남은 것이 곧 사라진다 |
 | 빠듯 | 이 속도면 초기화 전에 100%에 닿는다. 또는 85% 이상 썼다 |
 | 남음 | 이 속도면 초기화 때 70%도 못 쓴다 |
 | 보통 | 그 사이 |
 
-`route.py`는 위에서부터 처음 맞는 줄을 따른다.
+모든 난이도(high 포함)에서 다음 순서로 고른다.
 
-1. `--other-eyes`이고 Codex를 쓸 수 있으면 Codex. Codex를 못 쓰면 띄우지 않고 사용자에게 묻는다. Claude의 다른 모델이 봐도 되는지 답을 받으면 `--other-eyes` 대신 `--not-model <만든 모델의 별칭>`으로 다시 돌린다.
-2. Claude를 못 쓰면(닿음 · 없음) Codex. 둘 다 못 쓰면 띄우지 않는다.
-3. `mid`·`low`인데 Claude가 빠듯하고 Codex는 쓸 수 있고 빠듯하지 않으면 Codex. 어려운 일만 Claude에 남긴다.
-4. `mid`·`low`인데 Codex를 쓸 수 있고 Codex가 남고 Claude는 남지 않으면 Codex. 한쪽 구독만 남기지 않는다.
-5. 나머지는 기본 표. Fable이 빠듯하거나 닿았으면 opus로 내린다. Claude가 빠듯한데 Codex로 못 보내면 `mid`를 sonnet high로 내린다. Claude가 남으면 `mid`·`low`의 effort를 high로 올리고, Fable도 남으면 `mid` ship을 fable medium으로 올린다.
+1. `--without`, CLI 존재 여부, 주간 한도 닿음을 보고 쓸 수 없는 공급자를 제외한다. 둘 다 못 쓰면 띄우지 않는다.
+2. 독립 리뷰는 만든 공급자와 다른 곳으로만 보낸다. 다른 Claude 모델을 쓰기로 사용자가 결정한 경우 `--other-eyes` 대신 `--not-model`로 다시 돌린다.
+3. 일반 작업은 상태 순서 **남음 > 보통 > 모름 > 빠듯**을 비교한다. 같은 상태면 초기화 때 예상 잔량, 현재 잔량, 가까운 초기화 순서로 더 남는 공급자를 고른다. 예상 사용률은 위의 속도로 계산하며, 초기화가 6시간 안이거나 시각을 모르면 현재 사용률을 쓴다. 완전히 같을 때만 Claude를 우선한다. 번갈아 쓰는 기록은 두지 않는다.
+4. 출력 `후보:`에 두 공급자의 모델·effort·사용 가능 여부, `이유:`에 양쪽 쓴 비율과 속도·선정 기준이 나온다. JSON에는 `candidates`, `state`, `detail`, `why`가 있다.
 
-빠듯하면 일이 다른 곳으로 가서 속도가 떨어지고, 속도가 떨어지면 다시 돌아온다. 그래서 한 번의 판정을 오래 쓰지 않는다.
+`--usage`가 없으면 `usage.py`를 자동 읽는다. 실패·묵은 값·모르는 주간 값은 조용히 기본값으로 넘기지 않는다. 텍스트 첫 줄에 **사용량을 읽지 못함**과 `usage.py --refresh 0` 복구 명령을, JSON에는 `warnings`를 낸다. 자동 읽기인지 명시 입력인지 `usage_source`에도 남긴다. 명시한 `--usage`가 깨졌거나 스냅샷이 60분 넘게 묵었으면 오류로 멈춘다.
+
+빠듯하면 다른 공급자로 가서 속도가 떨어지고, 속도가 떨어지면 다시 돌아온다. 한 번의 판정을 오래 쓰지 않는다.
 
 ## 사용량을 읽는 곳
 
@@ -82,7 +104,7 @@ python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --level <high|mid|l
 구독에 따라 한도를 바로 채워 주는 리셋(limit reset)이 가끔 주어진다. 주간 리셋은 주간 한도를, Fable 리셋은 Fable에 쓴 주간 사용량만 채운다. 한 번 쓰면 되돌릴 수 없다(2026-11-25 확인, [About limit resets](https://support.claude.com/en/articles/17007452-about-limit-resets)).
 
 - **사용자만 쓴다.** 웹·데스크톱·모바일의 Settings > Usage에 있고 터미널에는 없다. 비서실장과 작업자는 쓰지 않고, 쓰라고 화면을 조작하지도 않는다.
-- `route.py`가 `리셋권: … 사용자에게 묻는다`를 낼 때만 묻는다. 급하고(`--urgent`), 한도에 닿았고, 초기화가 24시간 넘게 남았고, 다른 길이 모자랄 때다. 빈 메모리가 모자라 어차피 못 띄울 때는 묻지 않는다. Fable 리셋권은 `high` 일인데 Fable만 닿았을 때, 주간 리셋권은 Claude 주간에 닿았는데 Codex도 못 쓰거나 `high` 일일 때. Codex로 보내는 독립 리뷰(`--other-eyes`)에는 묻지 않는다.
+- `route.py`가 `리셋권: … 사용자에게 묻는다`를 낼 때만 묻는다. 급하고(`--urgent`), 한도에 닿았고, 초기화가 24시간 넘게 남았고, 다른 길이 모자랄 때다. 빈 메모리가 모자라 어차피 못 띄울 때는 묻지 않는다. Fable 리셋권은 Claude를 고른 `high` 일인데 Fable만 닿았을 때, 주간 리셋권은 Claude 주간에 닿았는데 Codex도 못 쓸 때다. Codex로 갈 수 있는 high 작업에는 Claude 리셋권을 묻지 않는다. Codex로 보내는 독립 리뷰(`--other-eyes`)에는 묻지 않는다.
 - 물을 때는 무엇이 급한지, 초기화까지 남은 시간, 리셋 없이 갈 길(예: opus high, Codex)과 그 차이를 함께 보여 준다. 몇 장 남았는지는 스크립트로 읽을 수 없으니 사용자에게 묻는다. 답은 `decisions.md`에 원문으로 적는다.
 - 초기화가 가깝거나 급하지 않으면 묻지 않고 기다리거나 내려 보낸다.
 
@@ -96,7 +118,7 @@ Codex 작업자도 `worker.md`와 brief를 읽고 같은 블록으로 끝낸다.
 - **ship과 run**은 작업 공간에서 띄우고 `--add-dir <상태>/tasks/<id>/out`으로 결과 폴더의 쓰기를 연다. `route.py`에 `--workspace <작업 공간>`을 꼭 준다. 없으면 `띄워도 되나: 아니오`가 나온다.
 - 상태 폴더가 임시 폴더나 그 작업 공간 안에 있으면 brief까지 쓰기 범위에 든다. 그때 `route.py`는 `띄워도 되나: 아니오`를 낸다. Claude로 보내거나 상태 폴더를 옮긴다.
 - 옮기지 않은 `out/result.md`가 있으면 보고판이 `내 차례`에 올린다.
-- ship은 `--approve-for-me`로 띄운다. Codex 샌드박스는 git worktree의 색인(본 저장소의 `.git` 아래)에 쓰지 못해 커밋이 막히고, 막힌 명령은 승인 요청으로 넘어간다. 이 옵션은 그 요청을 자동 검토로 보낸다. Claude 작업자의 `--permission-mode auto`와 같은 자리다. 샌드박스 밖 명령을 사람이 하나씩 확인하려면 `-a on-request`로 바꿔 띄운다. 샌드박스와 승인을 끄는 옵션은 쓰지 않는다.
+- ship은 `--approve-for-me`와 `--add-dir <결과 폴더>`로 띄운다. 이 옵션이 workspace-write를 정하므로 `-s`·`--sandbox`를 함께 붙이지 않는다(2026-11-29 설치 환경의 `codex --help`로 확인). Codex 샌드박스는 git worktree의 색인(본 저장소의 `.git` 아래)에 쓰지 못해 커밋이 막히고, 막힌 명령은 승인 요청으로 넘어간다. 이 옵션은 그 요청을 자동 검토로 보낸다. Claude 작업자의 `--permission-mode auto`와 같은 자리다. 샌드박스 밖 명령을 사람이 하나씩 확인하려면 `-a on-request`로 바꿔 띄운다. 샌드박스와 승인을 끄는 옵션은 쓰지 않는다.
 - run과 scout는 `-a on-request`로 띄운다. 승인 창이 뜨면 대신 누르지 않고 사용자에게 어느 탭인지 알린다.
 - push와 `gh`는 네트워크가 필요해 승인 요청으로 넘어간다. 자동 검토가 거절하면 작업자는 `needs-human`으로 끝낸다.
 
@@ -115,4 +137,4 @@ Codex 작업자도 `worker.md`와 brief를 읽고 같은 블록으로 끝낸다.
 - **같은 Claude 안에서 모델만**: 세션을 끝내고(`/exit`) 같은 pane에서 `herdr agent start <이름> --kind claude --pane <pane id> -- --resume <세션 이름이나 id> --model <별칭> --effort <effort> --permission-mode auto`. 같은 대화를 다른 모델로 다시 여는 것이라 대화가 이어지고, 같은 명령으로 되돌릴 수 있다.
 - **Claude ↔ Codex**: [이어 시키기](dispatch.md#이어-시키기)대로 지난 결과에 번호를 붙이고, 같은 작업 공간에 새 작업자를 첫 줄로 띄운다. brief의 `model`과 `worker`를 고치고 `결정 기록`에 옮긴 까닭을 적는다. 옛 세션은 대화가 거기에만 남아 있으니 그대로 둔다. 옛 세션을 닫는 것은 사용자에게 묻는다.
 
-옮길 후보를 고를 때는 일이 많이 남은 `mid`·`low` 작업부터 본다. 곧 끝나는 작업과 `high` 작업은 그대로 둔다.
+옮길 후보를 고를 때는 일이 많이 남은 작업부터 본다(high 포함). 공급자별 주간 여유를 다시 비교하고, 곧 끝나는 작업은 그대로 둔다.
