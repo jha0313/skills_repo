@@ -21,6 +21,9 @@ AUTO_COLS = ("이름", "켠 날", "하는 것", "저장소", "배포 명령", "�
 PROJECT_HEAD = "# 프로젝트"
 PROJECT_COLS = ("이름", "기준 브랜치", "밖으로 나가는 명령")   # gate.py가 읽는 칸
 CUT = "\x00"        # 주석이 있던 자리. 표의 줄 안에 있으면 그 줄은 읽지 못한 줄이다
+BAD = "\ufffd"       # 읽지 못한 글자. 깨진 바이트와 파일에 들어 있던 NUL이 이것이 된다
+STAMP = r"(\d{4}-\d\d-\d\d)\s+((?:[01]\d|2[0-3]):[0-5]\d)"   # 기록 줄의 날짜와 시각
+CODE_TAGS = "pre|script|style|textarea|xmp"   # 줄 첫머리에서 열면 닫힐 때까지 안의 글을 그대로 보이는 HTML 블록
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
 DONE_SHOWN = 10
@@ -28,7 +31,7 @@ DONE_SHOWN = 10
 
 def clean(raw, mark=""):
     """바이트 → 글. 주석은 지우고 그 자리에 mark를 남긴다. mark를 주면(권한을 읽는 파일) 닫히지 않은 주석은 끝까지 주석으로 본다."""
-    text = raw.decode("utf-8-sig", "replace").replace(CUT, " ")
+    text = raw.decode("utf-8-sig", "replace").replace(CUT, BAD)
     return re.sub(r"<!--.*?(?:-->|\Z)" if mark else r"<!--.*?-->", lambda m: mark + "\n" * m[0].count("\n"), text, flags=re.S)
 
 
@@ -44,18 +47,46 @@ def read(path, mark=""):
 
 def unfenced(text):
     """코드 블록 밖의 줄만 그대로 낸다. 블록의 줄은 "`"로 바꿔 낸다(표가 거기서 끊긴다).
-    닫는 줄은 여는 줄과 같은 글자이고 그보다 짧지 않아야 한다. 닫히지 않은 블록은 끝까지 블록이다."""
-    fence = None
+    닫는 줄은 여는 줄과 같은 글자이고 그보다 짧지 않아야 한다. 닫히지 않은 블록은 끝까지 블록이다.
+    백틱 뒤에 백틱이 또 나오는 줄은 한 줄 안의 코드라 블록을 열지 않는다. 줄 첫머리의 `<pre>` 같은 HTML 블록도 닫힐 때까지 블록이다."""
+    fence = tag = None
     for line in (text or "").splitlines():
         m = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence is None and not m:
-            yield line
-            continue
-        if fence is None:
+        if tag:
+            tag = None if re.search(rf"</{tag}\s*>", line, re.I) else tag
+        elif fence:
+            fence = None if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip() else fence
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
             fence = m[1]
-        elif m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
-            fence = None
+        else:
+            opened = re.match(rf" {{0,3}}<({CODE_TAGS})\b", line, re.I)
+            if not opened:
+                yield line
+                continue
+            tag = None if re.search(rf"</{opened[1]}\s*>", line[opened.end():], re.I) else opened[1]
         yield "`"
+
+
+def said(line):
+    """기록 줄의 `원문: "<말>"`에서 따옴표까지 포함한 말. 따옴표가 닫히지 않았거나 말이 비었으면 None.
+    줄 끝의 `| 사용:` 칸은 원문이 아니다."""
+    use = list(re.finditer(r"\s*\|\s*사용:", line))
+    m = re.search(r'원문:\s*(".*")\s*$', line[:use[-1].start()] if use else line)
+    return m[1] if m and m[1][1:-1].strip() else None
+
+
+def records(text):
+    """decisions.md의 줄마다 (줄, 기록으로 읽어도 되나). 기록 한 건은 한 줄이다.
+    코드 블록 안의 줄, 주석이 끼어 있던 줄, 글자가 깨진 줄은 읽지 않는다. 원문의 따옴표가 닫히지 않은 기록(여러 줄로 옮긴 말)이
+    나오면 그 아래 줄은 그 말의 일부일 수 있으니 끝까지 읽지 않는다. 닫는 따옴표는 원문의 끝(뒤에 `|`, `(`, 줄 끝)에 있어야 한다.
+    끄는 줄과 철회는 부르는 쪽에서 어느 줄이든 본다."""
+    inside = False
+    for line in unfenced(text):
+        yield line, not inside and CUT not in line and BAD not in line
+        use = list(re.finditer(r"\s*\|\s*사용:", line))
+        front = line[:use[-1].start()] if use else line
+        if re.match(r"-\s", line) and re.search(r'원문:\s*"', front) and not re.search(r'원문:\s*".*"\s*(?:[|(]|$)', front):
+            inside = True
 
 
 def short(text, limit=160):
@@ -95,31 +126,32 @@ def read_focus(text, today, warn):
 
 
 def cells(line):
-    """표의 한 줄 → 칸들. `\\|`는 칸 안의 글자다."""
+    """표의 한 줄 → 칸들. `\\|`는 칸 안의 글자다. `|`로 끝나지 않은 줄(끝 칸이 잘렸을 수 있다)은 None."""
     parts = re.split(r"(?<!\\)\|", line.strip())
-    return [c.replace("\\|", "|").strip() for c in parts[1:-1]]
+    return [c.replace("\\|", "|").strip() for c in parts[1:-1]] if len(parts) > 2 and not parts[-1] else None
 
 
 def tables(text):
     """표의 줄마다 (제목 줄, 머리 칸들, {머리 칸: 값} | None, 첫 칸). 코드 블록 안은 읽지 않는다.
-    머리 바로 아래에 칸 수가 같은 구분선이 없으면 표가 아니다. 칸 수가 머리와 다르거나, 주석이 끼어 있었거나,
-    글자가 깨진 줄은 None이다(첫 칸은 이름을 알아보는 데만 쓴다)."""
+    머리 바로 아래에 칸 수가 같은 구분선이 없으면 표가 아니다. 빈 줄이나 다른 글이 끼면 표는 거기서 끝난다.
+    칸 수가 머리와 다르거나, `|`로 끝나지 않았거나, 주석이 끼어 있었거나, 글자가 깨진 줄은 None이다(첫 칸은 이름을 알아보는 데만 쓴다)."""
     title, head, ready = "", None, False
     for line in unfenced(text):
         if line.startswith("#"):
             title, head = line.strip(), None
         elif re.match(r" {0,3}\|", line):
-            broken = CUT in line or "\ufffd" in line
             row = cells(line.replace(CUT, ""))
+            broken = CUT in line or BAD in line or row is None
+            row = row or [c.strip() for c in line.replace(CUT, "").strip().split("|")[1:]]   # 잘린 줄은 첫 칸(이름)만 알아본다
             ruler = bool(row) and all(re.fullmatch(r":?-+:?", c) for c in row)
             if head is None:
                 head, ready = (() if broken else tuple(row)), False
             elif not ready:
-                ready = bool(head) and ruler and len(row) == len(head)
+                ready = bool(head) and ruler and len(row) == len(head) and not broken
                 head = head if ready else ()
             elif not ruler:
                 yield title, head, dict(zip(head, row)) if len(row) == len(head) and not broken else None, (row or [""])[0]
-        elif line.strip():
+        else:
             head = None
 
 
@@ -168,11 +200,14 @@ def read_auto(text, warn):
 
 def rollback_failed(home, project):
     """그 프로젝트에서 '롤백 실패'로 사람을 기다리는 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다.
-    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다. 있는데 읽지 못한 결과도 멈춤으로 본다."""
+    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다. 있는데 읽지 못한 결과도 멈춤으로 본다.
+    brief를 읽지 못해 어느 프로젝트의 작업인지 모르면 이 프로젝트의 것으로 본다."""
     found, root = [], home / "tasks"
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
+        if not folder.is_dir() or folder.name.startswith("."):
+            continue
         head = read_brief(read(folder / "brief.md") or "")
-        if head.get("project") != project or head.get("closed"):
+        if head.get("project") and (head["project"] != project or head.get("closed")):
             continue
         for place in ("result.md", "out/result.md"):
             body = read(folder / place)
@@ -185,18 +220,18 @@ def rollback_failed(home, project):
 
 def rule_written(decisions, since, project, word):
     """사용자가 켠 규칙이 decisions.md에 있고 그 뒤에 끄지 않았는가.
-    켠 줄은 `- <켠 날> <HH:MM> <프로젝트> 규칙 켬(<낱말들>) | 원문: "<말>"`이어야 한다. 시각이나 원문이 없거나, 주석이 끼어 있었거나,
-    코드 블록 안에 있는 줄은 켠 줄이 아니다. 끈 줄은 `- <날짜> <시각> <프로젝트> 규칙 끔(<낱말들>)`로 시작하면 된다(괄호가 비면 모두 끈다).
+    켠 줄은 `- <켠 날> <HH:MM> <프로젝트> 규칙 켬(<낱말들>) | 원문: "<말>"`이어야 한다. 시각이 틀렸거나, 원문이 비었거나 따옴표가
+    닫히지 않았거나, 주석이 끼어 있었거나, 글자가 깨졌거나, 코드 블록이나 여러 줄로 옮긴 말 안에 있는 줄은 켠 줄이 아니다. 끈 줄은 `- <날짜> <시각> <프로젝트> 규칙 끔(<낱말들>)`로 시작하면 된다(괄호가 비면 모두 끈다).
     이름이 일부만 같은 다른 프로젝트의 줄이나 원문 속의 글자로는 켜지지 않는다."""
     name, on = re.escape(project), False
-    turn_on = re.compile(rf'-\s+(\d{{4}}-\d\d-\d\d)\s+\d\d:\d\d\s+{name}\s+규칙\s*켬\(([^)]*)\)\s*\|\s*원문:\s*"[^"]')
+    turn_on = re.compile(rf"-\s+{STAMP}\s+{name}\s+규칙\s*켬\(([^)]*)\)\s*\|\s*원문:")
     turn_off = re.compile(rf"-\s+\S+\s+\S+\s+{name}\s+규칙\s*끔\(([^)]*)\)")
-    for line in unfenced(decisions):
+    for line, whole in records(decisions):
         off, m = turn_off.match(line.replace(CUT, "")), turn_on.match(line)
         if off:
             words = [w for w in re.split(r"[·,\s]+", off[1]) if w]
             on = on and bool(words) and word not in words
-        elif m and CUT not in line and m[1] == since and word in re.split(r"[·,\s]+", m[2]):
+        elif m and whole and said(line) and m[1] == since and word in re.split(r"[·,\s]+", m[3]):
             on = True
     return on
 
