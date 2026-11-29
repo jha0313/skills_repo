@@ -18,6 +18,17 @@ KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "DECISION",
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
 DONE_SHOWN = 10
+LESSONS_MAX = 20
+
+
+def has_receipt(text):
+    """한 줄의 명령 → 수치 결과만 인정한다. 말로 한 통과 주장이나 다른 필드는 제외한다."""
+    for line in text.splitlines():
+        match = re.fullmatch(
+            r"\s*(?:[-*] )?([^→]+?)\s+→\s+(?:(?:종료 코드|exit code):?\s+-?\d+|[1-9]\d* passed|통과 [1-9]\d*개)\s*", line)
+        if match and match[1].strip(" `"):
+            return True
+    return False
 
 
 def read(path):
@@ -95,7 +106,7 @@ def read_result(text):
     return out
 
 
-def load_task(folder, today, warn):
+def load_task(folder, today, warn, receipts_from=None):
     """(그룹, 사람 차례인가, 막혔나, 한 줄 설명)을 정한다."""
     task = {"id": short(folder.name, 60), "project": "?", "kind": "?", "due": None, "human": False, "stuck": False}
 
@@ -122,13 +133,18 @@ def load_task(folder, today, warn):
     if state == "done":
         mark = hashlib.sha256((folder / "result.md").read_bytes()).hexdigest()[:8]
     checked = head.get("checked", "")
-    fresh = bool(mark) and checked.startswith(mark)
+    fresh = bool(mark) and (checked == mark or checked.startswith(mark + " "))
+    direct = fresh and checked.startswith(mark + " 직접 확인: ") and has_receipt(checked[len(mark + " 직접 확인: "):])
+    started = days_until(head.get("started", ""), receipts_from) if receipts_from is not None else None
+    legacy = started is not None and started < 0
+    missing = state == "done" and not legacy and not has_receipt(result.get("EVIDENCE", "")) and not direct
+    flag = "근거 없음: " if missing else ""
 
     if head.get("closed"):
         note = short(head["closed"])
-        return put("끝남", note + (" (확인 기록 없음)" if state == "done" and not fresh else ""))
+        return put("끝남", flag + note + (" (확인 기록 없음)" if state == "done" and not fresh else ""))
     if head.get("ask"):
-        return put("내 차례", "답을 기다림: " + short(head["ask"]), human=True)
+        return put("내 차례", flag + "답을 기다림: " + short(head["ask"]), human=True)
     if state == "broken":
         return put("내 차례", "result.md의 RESULT를 읽지 못함. 완료로 치지 않음", stuck=True)
     if state in ("needs-human", "needs-decision"):
@@ -136,7 +152,10 @@ def load_task(folder, today, warn):
         return put("내 차례", f"{state}: {short(why) or '이유가 비어 있음'}", human=True)
     if state in ("blocked", "failed"):
         return put("내 차례", f"{state}: {short(result.get('SUMMARY')) or '이유가 비어 있음'}", stuck=True)
-    if state == "done" and not result.get("EVIDENCE"):
+    if missing:
+        why = "EVIDENCE가 비어 있음" if not result.get("EVIDENCE") else "EVIDENCE에 명령 → 종료 코드(또는 통과 수)가 없음"
+        return put("내 차례", f"근거 없음: {why}. 직접 확인 필요, 지문 {mark}", stuck=True)
+    if state == "done" and legacy and not result.get("EVIDENCE"):
         return put("내 차례", "done이라는데 EVIDENCE가 비어 있음. 완료로 치지 않음", stuck=True)
     if state == "done":
         label = "확인됨" if fresh else f"{'확인 뒤 결과가 바뀜' if checked else '확인 전(작업자의 말)'}, 지문 {mark}"
@@ -157,11 +176,24 @@ def line_of(item):
 
 def board(home, today):
     warn, tasks = [], []
+    receipts_from = None
+    cutoff = read(home / "receipts-from")
+    if cutoff is not None:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cutoff.strip()):
+                raise ValueError
+            receipts_from = datetime.date.fromisoformat(cutoff.strip())
+        except ValueError:
+            warn.append("receipts-from 날짜를 읽지 못함. 모든 작업에 영수증 검사 적용")
+    lessons = read(home / "lessons.md")
+    count = sum(bool(line.strip()) and not line.lstrip().startswith("#") for line in (lessons or "").splitlines())
+    if count > LESSONS_MAX:
+        warn.append(f"배운 것 {count}줄 — 합치세요")
     order, deadlines = read_focus(read(home / "focus.md"), today, warn)
     root = home / "tasks"
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         if folder.is_dir() and not folder.name.startswith("."):
-            tasks.append(load_task(folder, today, warn))
+            tasks.append(load_task(folder, today, warn, receipts_from))
     open_tasks = [t for t in tasks if t["group"] != "끝남"]
 
     dated = []

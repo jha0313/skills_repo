@@ -8,7 +8,7 @@ model: <!-- route.py가 낸 값. 공급자 모델 effort (예: claude opus high,
 worker: <!-- 작업자가 있는 곳. herdr는 세션 이름과 탭·pane id(예: herdr pay_fix, wT:t2 · wT:p9), subagent는 이름. 보고판에 나온다 -->
 workspace: <!-- 작업할 절대 경로 -->
 ask: <!-- 사용자 답을 기다리는 것. 답을 받으면 비운다 -->
-checked: <!-- inbox.py가 보여 준 지문 + 무엇을 확인했나 -->
+checked: <!-- inbox.py의 지문 + 무엇을 확인했나. 영수증 없으면 <지문> 직접 확인: <명령> → 종료 코드 0 -->
 closed: <!-- YYYY-MM-DD 어떻게 끝났나 -->
 
 ## 사용자 의도

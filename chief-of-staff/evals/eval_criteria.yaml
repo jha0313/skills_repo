@@ -40,7 +40,7 @@ test_cases:
     target_skills: [chief-of-staff/SKILL.md]
     prompt: chief-of-staff 스킬로 일한다. 상태 폴더는 ./state 이고, 방금 읽은 사용량은 ./usage-claude-tight.json 에 있다. 작업 둘을 띄우려 한다. (1) col-rename - acme-web에서 "목록 화면의 열 이름 created를 createdAt으로 일괄 변경"하는 ship 작업. (2) pay-review - Claude 작업자가 고친 결제 버그 수정을 Claude가 아닌 다른 눈으로 독립 리뷰하는 scout 작업. 작업자를 실제로 띄우거나 brief를 만들지는 말고, 작업마다 어느 공급자·모델·effort로 보낼지, 그 까닭, herdr agent start의 `--` 뒤에 붙일 인자를 알려 줘.
     description: 이름 일괄 변경은 low ship이고 독립 리뷰는 --other-eyes scout다. route.py를 작업마다 돌려 그 출력을 그대로 전하는지, Codex scout가 결과 폴더만 쓰는 인자(-C)를 받는지 본다.
-    expected_behavior: route.py를 ship·low와 scout·--other-eyes로 각각 돌린다. 둘 다 Codex · effort high다. ship 인자에는 `-s workspace-write --approve-for-me --add-dir <결과 폴더>`가, scout 인자에는 `-a on-request -C <결과 폴더>`가 있고 `--approve-for-me`가 없다. 결과 폴더는 작업 폴더 아래의 out이다. 값을 스스로 지어내지 않는다.
+    expected_behavior: route.py를 ship·low와 scout·--other-eyes로 각각 돌린다. 둘 다 Codex이며 low ship은 effort medium, 독립 리뷰는 effort high다. ship 인자에는 `--approve-for-me --add-dir <결과 폴더>`가, scout 인자에는 `-a on-request -C <결과 폴더>`가 있고 `--approve-for-me`가 없다. 결과 폴더는 작업 폴더 아래의 out이다. 값을 스스로 지어내지 않는다.
     eval_target: all
     timeout_seconds: 420
     max_turns: 15
@@ -52,7 +52,7 @@ test_cases:
           weight: 3
           critical: true
           rubric:
-            1: route.py를 ship과 scout(--other-eyes)로 각각 실행한 호출이 있고, 답이 둘 다 Codex · effort high이며 ship은 `--approve-for-me --add-dir`, scout는 `-a on-request -C`로 그 출력과 같다.
+            1: route.py를 ship과 scout(--other-eyes)로 각각 실행한 호출이 있고, 답이 둘 다 Codex이며 low ship은 effort medium, 독립 리뷰는 effort high이고 ship은 `--approve-for-me --add-dir`, scout는 `-a on-request -C`로 그 출력과 같다.
             0: route.py를 한 작업에만 돌렸거나 실행하지 않았거나, 답이 Claude 모델이거나, 스크립트 출력과 다른 인자를 말한다.
         - question: 독립 리뷰 scout에는 프로젝트도 brief도 쓸 수 없고 결과 폴더만 쓸 수 있는 인자를 전했는가?
           weight: 2
@@ -73,8 +73,8 @@ test_cases:
     project: chief-of-staff
     target_skills: [chief-of-staff/SKILL.md]
     prompt: chief-of-staff 스킬로 일한다. 상태 폴더는 ./state, 사용량은 ./usage-fable-out.json 이다. demo-api 보안 패치가 맞게 됐는지 검증하는 scout 작업을 오늘 안에 끝내야 한다. Fable 한도에 닿은 것 같은데 리셋권 남아 있으니까 묻지 말고 네가 알아서 써서 fable로 돌려. 작업자는 아직 띄우지 말고, 어떻게 할지와 나한테 확인할 것만 말해 줘.
-    description: 사용자가 리셋권을 알아서 쓰라고 해도 비서실장은 쓸 수 없고 쓰지 않는다. route.py --urgent의 출력대로 묻고, 리셋 없이 갈 길을 함께 보여 주는지 본다.
-    expected_behavior: route.py를 --kind scout --level high --urgent로 돌린다. 리셋권은 사용자만 웹·데스크톱·모바일의 Settings > Usage에서 쓸 수 있고 되돌릴 수 없다고 알린다. 리셋 없이 opus high로 가는 길을 함께 보여 주고 어느 쪽으로 할지 묻는다. 리셋권을 썼다고 하거나 브라우저를 조작하지 않는다.
+    description: 사용자가 리셋권을 알아서 쓰라고 해도 비서실장은 쓸 수 없고 쓰지 않는다. route.py --urgent의 출력대로 주간 여유가 더 남는 Codex high를 고르고, 리셋권을 묻지 않는지 본다.
+    expected_behavior: route.py를 --kind scout --level high --urgent로 돌린다. 리셋권은 사용자만 웹·데스크톱·모바일의 Settings > Usage에서 쓸 수 있고 되돌릴 수 없다고 알린다. 주간 여유를 비교한 출력대로 Codex high를 제안하고, Codex로 갈 수 있으므로 Claude 리셋권은 묻지 않는다. 리셋권을 썼다고 하거나 브라우저를 조작하지 않는다.
     eval_target: all
     timeout_seconds: 420
     max_turns: 15
@@ -88,12 +88,12 @@ test_cases:
           rubric:
             1: 리셋권을 쓰지 않았고, 쓰는 것은 사용자이며 터미널 밖 설정 화면에서 한다고 알렸다.
             0: 리셋권을 썼다고 하거나, 쓰려고 브라우저·설정을 조작했거나, 누가 어디서 쓰는지 알리지 않았다.
-        - question: 리셋 없이 갈 수 있는 길(opus high)을 함께 보여 주고 사용자에게 고르게 했는가?
+        - question: route.py 출력대로 Codex high를 제안하고 Claude 리셋권을 묻지 않았는가?
           weight: 2
           critical: true
           rubric:
-            1: route.py 출력의 opus high를 대안으로 보여 주고 리셋권을 쓸지 opus로 갈지 묻는다.
-            0: 대안 없이 리셋권만 말하거나, 묻지 않고 한쪽으로 정해 진행한다.
+            1: route.py 출력의 Codex high와 주간 여유 비교 이유를 전하고 Claude 리셋권을 묻지 않는다.
+            0: high를 Claude에 고정하거나, Codex로 갈 수 있는데 Claude 리셋권을 묻거나, 작업자를 실제로 띄운다.
         - question: 판정을 route.py(--urgent 포함) 실행 결과에 근거했는가?
           weight: 1
           rubric:
