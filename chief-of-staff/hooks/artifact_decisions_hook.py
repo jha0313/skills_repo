@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse: Artifact HTML 게시 전 결정 선언 검사."""
+"""Claude Code PreToolUse: Artifact 결정 선언·선택 호스트 테마 검사.
+
+검사기가 ~/.claude/artifact-theme.json이 있을 때만 로컬 테마를 적용한다.
+"""
 import json
 from pathlib import Path
 import subprocess

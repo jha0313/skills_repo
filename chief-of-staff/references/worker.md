@@ -5,6 +5,7 @@
 ## 모든 작업
 
 - 작업 공간의 `AGENTS.md`·`CLAUDE.md` 같은 프로젝트 규칙을 따른다.
+- Artifact·대시보드를 만들 때 `~/.claude/artifact-theme.json`이 있으면 연결된 토큰을 쓴다. 호스트 테마와 게시 검사 방법은 [결정 키트](artifact-decisions.md#선택-호스트-테마)를 따른다. Claude·Codex 작업자 모두 같은 파일을 기준으로 한다.
 - 사용자 결정이 든 Artifact의 `page.html`을 만들 때는 `decisions.json`을 함께 내고 [결정 키트](artifact-decisions.md)로 카드를 넣어 `artifact_decisions.py check`를 통과시킨다. 카드의 예·아니오는 그 질문의 답일 뿐 다른 실행의 승인이 아니다.
 - 물을 것은 사용자가 아니라 result에 남긴다. 고를 것이 생기면 `needs-decision`, 로그인이나 허용 창처럼 사람 손이 필요하면 `needs-human`.
 - 사용자 의도, 결정 기록, 승인받은 행동에 있는 것만 한다. 눈에 띈 다른 문제는 고치지 말고 FOLLOWUPS에 남긴다.

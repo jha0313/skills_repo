@@ -20,6 +20,44 @@ SKIP = {"head", "script", "style", "template"}
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 
 
+def load_theme(config=None):
+    """선택적인 호스트 설정. 없으면 기존 키트와 검사 결과를 유지한다."""
+    path = (config or Path.home() / ".claude/artifact-theme.json").expanduser()
+    if config is None and not path.exists():
+        return None
+    data = json.loads(path.read_text("utf-8"))
+    if not isinstance(data, dict) or any(not isinstance(data.get(k), str) or not data[k].strip()
+                                         for k in ("tokens_file", "marker")):
+        raise ValueError("테마 설정에는 tokens_file과 marker 문자열이 필요합니다")
+
+    def read(key):
+        target = Path(data[key]).expanduser()
+        return (target if target.is_absolute() else path.parent / target).read_text("utf-8").strip()
+
+    tokens = read("tokens_file")
+    if data["marker"] not in tokens or ":root" not in tokens or "</style" in tokens.lower():
+        raise ValueError("테마 토큰에는 marker와 :root가 필요하며 style 종료 태그는 쓸 수 없습니다")
+    cards = ""
+    if "card_css_file" in data:
+        if not isinstance(data["card_css_file"], str) or not data["card_css_file"].strip():
+            raise ValueError("card_css_file은 CSS 파일 경로여야 합니다")
+        cards = read("card_css_file")
+        if "</style" in cards.lower():
+            raise ValueError("카드 CSS에는 style 종료 태그를 쓸 수 없습니다")
+    return {"tokens": tokens, "cards": cards, "config": str(path), "file": data["tokens_file"]}
+
+
+def check_theme(source, theme):
+    if theme is None:
+        return []
+    page = Page(source)
+    styles = [n for n in page.nodes if n.tag == "style" and n.attrs.get("media", "").strip() in {"", "all", "screen"} and not any(
+        a.tag in {"template", "svg"} and n.inside(a) for a in page.nodes)]
+    if any(n.text().lstrip().startswith(theme["tokens"]) for n in styles):
+        return []
+    return [f'테마 검사: {theme["file"]}의 토큰 블록을 표식 포함 <style> 맨 앞에 그대로 붙이세요 (설정: {theme["config"]})']
+
+
 @dataclass
 class Node:
     tag: str
@@ -127,7 +165,7 @@ def validate(decisions, name):
             raise ValueError("anchor가 비었습니다")
 
 
-def inject(source, decisions, name):
+def inject(source, decisions, name, theme=None):
     validate(decisions, name)
     source = remove_kit(source)
     page = Page(source)
@@ -139,7 +177,12 @@ def inject(source, decisions, name):
 
     head = next((n.opened for n in page.nodes if n.tag == "head"), 0)
     body = next((n.opened for n in page.nodes if n.tag == "body"), head)
-    add(head, f'<meta charset="utf-8"><meta name="chief:decisions" content="{len(decisions)}"><style id="chief-decision-style">' + (ASSETS / "decision-kit.css").read_text("utf-8") + "</style>")
+    theme_style = '<style id="chief-artifact-theme">' + theme["tokens"] + '</style>' if theme else ''
+    card_css = (ASSETS / "decision-kit.css").read_text("utf-8")
+    if theme:
+        card_css += "\n" + theme["cards"]
+    add(head, f'<meta charset="utf-8"><meta name="chief:decisions" content="{len(decisions)}">' + theme_style
+        + '<style id="chief-decision-style">' + card_css + "</style>")
     top, links = [], []
     for d in decisions:
         esc = lambda value: html.escape(value, quote=True)
@@ -224,13 +267,18 @@ def main():
     ins.add_argument("--out", type=Path)
     chk = subs.add_parser("check")
     chk.add_argument("page", type=Path)
+    for command in (ins, chk):
+        command.add_argument("--theme", type=Path, help="선택 테마 설정 JSON (기본: ~/.claude/artifact-theme.json, 없으면 미적용)")
     args = ap.parse_args()
     fix = ["python3", "-I", str(Path(__file__).resolve()), "inject", str(args.page), "--decisions", "decisions.json", "--name", "페이지 이름"]
+    if args.theme:
+        fix.extend(["--theme", str(args.theme)])
     try:
         source = args.page.read_text("utf-8")
+        theme = load_theme(args.theme)
         if args.command == "inject":
-            source = inject(source, json.loads(args.decisions.read_text("utf-8")), args.name)
-        errors = check(source)
+            source = inject(source, json.loads(args.decisions.read_text("utf-8")), args.name, theme)
+        errors = check(source) + check_theme(source, theme)
         if errors:
             for error in errors:
                 print("실패: " + error, file=sys.stderr)

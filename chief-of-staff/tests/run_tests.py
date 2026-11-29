@@ -2061,5 +2061,81 @@ class ArtifactDecisions(Base):
             self.assertIn(required, js)
 
 
+class ArtifactThemes(Base):
+    cli = ArtifactDecisions.cli
+    injected = ArtifactDecisions.injected
+    hook = ArtifactDecisions.hook
+
+    def theme(self):
+        folder = Path.home() / ".claude"
+        folder.mkdir()
+        self.tokens = "/* demo-theme:v1 */\n:root { --demo-bg: #101010; color-scheme: dark; }\n@media (prefers-color-scheme: light) { :root:not([data-theme=\"dark\"]) { --demo-bg: #fafafa; } }\n:root[data-theme=\"light\"] { --demo-bg: #fafafa; }"
+        (folder / "tokens.css").write_text(self.tokens, "utf-8")
+        (folder / "cards.css").write_text(".chief-dk { --dk-bg: var(--demo-bg); }", "utf-8")
+        self.config = folder / "artifact-theme.json"
+        self.config.write_text(json.dumps({"tokens_file": "tokens.css", "marker": "demo-theme:v1",
+                                           "card_css_file": "cards.css"}), "utf-8")
+
+    def test_absent_theme_keeps_previous_output_and_checks(self):
+        first = self.injected()
+        self.assertNotIn("chief-artifact-theme", first)
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+        self.assertEqual(self.hook(file_path="page.html").returncode, 0)
+
+    def test_theme_inject_cards_and_idempotence(self):
+        self.theme()
+        first = self.injected()
+        self.assertIn(self.tokens, first)
+        self.assertIn(".chief-dk { --dk-bg: var(--demo-bg); }", first)
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+        self.assertEqual(self.hook(file_path="page.html").returncode, 0)
+        self.assertEqual(self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo").returncode, 0)
+        self.assertEqual(first, self.page.read_text("utf-8"))
+
+    def test_missing_changed_and_inert_tokens_block_publish(self):
+        self.theme()
+        first = self.injected()
+        for bad in (first.replace(self.tokens, ""), first.replace("#101010", "#202020"),
+                    first.replace(self.tokens, "demo-theme:v1"),
+                    first.replace(self.tokens, "/*\n" + self.tokens + "\n*/"),
+                    first.replace('<style id="chief-artifact-theme">', '<style id="chief-artifact-theme" media="print">'),
+                    first.replace('<style id="chief-artifact-theme">', '<template><style id="chief-artifact-theme">').replace(self.tokens + '</style>', self.tokens + '</style></template>'),
+                    first.replace('<style id="chief-artifact-theme">', '<script type="text/plain">')):
+            with self.subTest(source=bad[:40]):
+                self.page.write_text(bad, "utf-8")
+                self.assertEqual(self.cli("check", self.page).returncode, 1)
+                blocked = self.hook(file_path="page.html")
+                self.assertEqual(blocked.returncode, 2)
+                self.assertIn("토큰 블록", blocked.stderr)
+
+    def test_zero_decisions_still_require_tokens_and_explicit_config_works(self):
+        self.theme()
+        custom = self.config.with_name("custom.json")
+        self.config.rename(custom)
+        self.page = self.home / "zero.html"
+        self.page.write_text('<meta name="chief:decisions" content="0">', "utf-8")
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+        self.assertEqual(self.cli("check", self.page, "--theme", custom).returncode, 1)
+        self.page.write_text('<meta name="chief:decisions" content="0"><style>' + self.tokens + '</style>', "utf-8")
+        self.assertEqual(self.cli("check", self.page, "--theme", custom).returncode, 0)
+
+    def test_broken_config_fails_closed_without_writing_page(self):
+        self.theme()
+        first = self.injected()
+        for value in ("{", "[]", '{}', '{"tokens_file":"absent.css","marker":"x"}'):
+            self.config.write_text(value, "utf-8")
+            self.assertEqual(self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo").returncode, 1)
+            self.assertEqual(self.page.read_text("utf-8"), first)
+            self.assertEqual(self.hook(file_path="page.html").returncode, 2)
+
+    def test_card_css_is_optional(self):
+        self.theme()
+        self.config.write_text(json.dumps({"tokens_file": "tokens.css", "marker": "demo-theme:v1"}), "utf-8")
+        first = self.injected()
+        self.assertIn(self.tokens, first)
+        self.assertNotIn("--dk-bg: var(--demo-bg)", first)
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

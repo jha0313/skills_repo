@@ -40,6 +40,20 @@ python3 -I chief-of-staff/scripts/artifact_decisions.py check publish.html
 
 ## 게시 훅과 한계
 
+### 선택 호스트 테마
+
+`~/.claude/artifact-theme.json`이 없으면 기존 카드 모양과 검사를 그대로 쓴다. 호스트별 테마를 강제하려면 이 파일을 직접 만든다(자동 설치 없음). 개인 색상과 글꼴은 공개 스킬 밖에 둔다.
+
+```json
+{"tokens_file": "artifact-theme/tokens.css", "marker": "my-theme:v1", "card_css_file": "artifact-theme/cards.css"}
+```
+
+경로는 설정 파일 폴더 기준이며 절대 경로와 `~`도 된다. `tokens_file`과 `marker`는 필수, `card_css_file`은 선택이다. 토큰 CSS에는 표식과 `:root` 기본값을 넣고, 필요하면 시스템 밝기·`data-theme`에 따른 값을 정의한다. 카드 CSS는 `.chief-dk`의 `--dk-bg`, `--dk-card`, `--dk-ink`, `--dk-muted`, `--dk-line`, `--dk-accent`, `--dk-selected`를 그 토큰에 연결한다. 글꼴은 `.chief-dk`의 `font-family`로 연결한다.
+
+`inject`는 토큰 스타일과 카드 연결 CSS를 키트에 함께 넣는다. 기존 본문 색은 작성자가 토큰을 쓰도록 만든다. `check`와 게시 훅은 활성 `<style>`에 표식 포함 토큰 블록이 파일과 그대로 같은지 검사한다(양끝 공백 제외). 주석·스크립트·template 안의 사본은 인정하지 않는다. 실패하면 붙일 파일을 한 줄로 알려 주며 추가 승인이나 대기는 없다. 설정이 있는데 깨졌거나 참조 파일을 못 읽으면 차단한다. 두 명령의 `--theme <설정.json>`으로 다른 호스트 설정을 검증할 수 있다.
+
+이는 토큰 블록의 일치 검사이며, 본문 전체가 토큰을 쓰는지나 뒤의 CSS가 토큰을 덮는지까지 판정하지 않는다. 테마 변경 뒤에는 페이지를 다시 빌드하거나 inject하고 검사한다. 결정 지문·메시지·기존 카드 구조 검사 규칙은 같다.
+
 설정 JSON은 [README의 설치 조각](../README.md#artifact-결정-카드)을 쓴다. 자동 설치하지 않는다. 훅은 stdin의 `tool_name`, `tool_input`, 선택적인 `cwd`를 읽는다. 도구가 정확히 `Artifact`이고 action이 없거나 `publish`, `.html`이며 truthy `asset`이 아닐 때만 검사한다. 상대 경로는 `cwd` 기준이다. 실패는 stderr에 고치는 명령과 함께 쓰고 2로 끝난다. 다른 도구·asset·다른 action·HTML 아닌 파일은 0이다.
 
 이는 결정 UI의 구조 검사다. 모델이 결정을 전부 적었는지, `decisions-none`의 까닭이 참인지, 질문이 적절한지까지 판정하지 않는다. 키트 스크립트는 배포된 원본과 같아야 한다. 키트 업데이트 뒤에는 inject를 다시 한다. 이 훅을 설치하지 않은 호스트나 다른 게시 경로에는 강제가 없다. 역할·승인 전체를 잠그는 훅이나 샌드박스도 아니다.
