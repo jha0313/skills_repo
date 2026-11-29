@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """묻지 않고 하는 머지를 켜고, 끄고, gate.py가 모두 "예"라고 한 머지를 승인으로 적는다. 표준 라이브러리만, 네트워크 없음.
 상태 폴더의 auto.json을 쓰는 것은 이 스크립트뿐이다. 그 파일을 손으로 고치지 않는다. 명령마다 decisions.md에 사람이 읽을
-한 줄을 덧붙인다. 그 줄은 기록일 뿐이고 권한은 auto.json에서만 읽는다. 머지하거나 다른 명령을 실행하지 않는다.
+한 줄을 덧붙인다. 그 줄은 기록일 뿐이고 권한은 auto.json에서만 읽는다. 머지하지 않는다. 시험 명령도 돌리지 않고 셸이 읽을 수
+있는지만 본다(`sh -n`). 한 번에 한 명령만 고치게 상태 폴더를 잠그고 돈다.
 
   auto.py on --project <이름> --repo https://<호스트>/<소유자>/<저장소> --base <기준 브랜치> --method squash|merge|rebase \\
              --test '<머지 뒤에 돌릴 셸 명령 한 줄>' --said '<켜라는 사용자의 말 전체>'
@@ -17,10 +18,13 @@ grant  gate.py와 같은 조건을 본다. 모두 "예"일 때만 승인을 적�
 값은 모두 한 줄이다(여러 줄로 온 말은 줄바꿈을 " / "로 바꿔 준다). 비밀값은 [가림]으로 바꿔 준다.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,6 +32,25 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate  # noqa: E402
 import inbox  # noqa: E402
+
+
+@contextlib.contextmanager
+def locked(home):
+    """읽고 고쳐 쓰는 동안 다른 auto.py 명령이 끼지 못하게 상태 폴더를 잠근다. 잠금 파일을 따로 만들지 않는다."""
+    held = os.open(home, os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(held)
+
+
+def parses(command):
+    """셸이 읽을 수 있는 명령인가. 읽히기만 하고 실행되지 않는다."""
+    try:
+        return subprocess.run(["sh", "-n", "-c", command], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def load(home):
@@ -45,8 +68,12 @@ def save(home, data):
         raise ValueError(why)
     path = home / inbox.AUTO_FILE
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", "utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", "utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def note(home, line):
@@ -58,6 +85,15 @@ def note(home, line):
     return line
 
 
+def save_or_say(home, data, undone):
+    """쓰지 못했으면 방금 덧붙인 기록이 사실이 아니라는 줄을 남기고 실패를 그대로 올린다."""
+    try:
+        save(home, data)
+    except OSError:
+        note(home, undone)
+        raise
+
+
 def turn_on(args, home, when):
     data = load(home)
     if data is None:
@@ -65,13 +101,13 @@ def turn_on(args, home, when):
     data["projects"][args.project] = {"since": when, "repo": args.repo, "base": args.base, "method": args.method,
                                       "test": args.test, "said": args.said}
     data["grants"] = {t: g for t, g in data["grants"].items() if g["project"] != args.project}
-    why = inbox.auto_problem(data)
+    why = inbox.auto_problem(data) or (None if parses(args.test) else "--test를 셸이 읽지 못한다(구문 오류)")
     if why:
         print(f"auto.py: 켜지 않음. {why}", file=sys.stderr)
         return 2
     line = note(home, f'- {when} {args.project} 규칙 켬(merge) | 원문: "{args.said}" | 저장소 {args.repo} · 기준 브랜치 {args.base} · '
-                      f"머지 방식 {args.method} · 머지 뒤 시험: {args.test}")   # 기록이 먼저다. 여기서 끊기면 꺼진 채로 남는다
-    save(home, data)
+                      f"머지 방식 {args.method} · 머지 뒤 시험: {args.test}")   # 기록이 먼저다. 여기서 끊기면 켜지지 않은 채로 남는다
+    save_or_say(home, data, f"- {when} {args.project} 위의 규칙 켬은 적히지 않았다({inbox.AUTO_FILE}을 쓰지 못함). 앞선 값이 그대로다")
     print(f"켰다: {args.project}의 머지({home / inbox.AUTO_FILE})")
     print(f"decisions.md에 적은 줄:\n{line}")
     return 0
@@ -111,10 +147,10 @@ def grant(args, when):
         return 2
     what = f"{v['url']} head {v['head']} 기준 브랜치 {v['base']}"
     again = shlex.join(["python3", "-I", str(Path(gate.__file__).resolve()), "--home", str(home.resolve()), "--task", args.task,
-                        "--still-on", "--url", v["url"], "--head", v["head"]])
+                        "--still-on", "--grant", gate.stamp(data["projects"][v["project"]], data["grants"][args.task])])
     line = note(home, f"- {when} {v['project']}/{args.task} 자동(merge) | 규칙: {v['since']} | 대상: {what} | "
                       f"조건: gate.py 모두 예({v['names']}) | 사용: 아직")
-    save(home, data)
+    save_or_say(home, data, f"- {when} {v['project']}/{args.task} 위의 자동(merge)은 적히지 않았다({inbox.AUTO_FILE}을 쓰지 못함)")
     print("brief의 승인받은 행동에 적을 줄(들여 쓴 세 줄까지 그대로):")
     print(f"- {when} 규칙: {v['since']} | 행동: merge | 대상: {what} | 명령: {v['command']} | 결과: 아직")
     print(f"  시험: {v['test']}")
@@ -153,7 +189,8 @@ def main(argv=None):
         print(f"auto.py: 상태 폴더가 없음: {home}", file=sys.stderr)
         return 2
     try:
-        return grant(args, when) if args.command == "grant" else (turn_on if args.command == "on" else turn_off)(args, home, when)
+        with locked(home):
+            return grant(args, when) if args.command == "grant" else (turn_on if args.command == "on" else turn_off)(args, home, when)
     except OSError as error:
         print(f"auto.py: 파일을 쓰지 못함({error.__class__.__name__}). {inbox.AUTO_FILE}과 decisions.md의 마지막 줄을 확인한다", file=sys.stderr)
         return 2

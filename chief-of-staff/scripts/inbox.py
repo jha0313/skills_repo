@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import unicodedata
 from pathlib import Path
@@ -22,7 +23,7 @@ BAD = "\ufffd"       # 읽지 못한 글자
 TASK_ID = r"[a-z0-9][a-z0-9-]*"
 SEG = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 REPO_URL = rf"https://[A-Za-z0-9][A-Za-z0-9.-]*/{SEG}/{SEG}"
-PR_URL = REPO_URL + r"/pull/[0-9]+"
+PR_URL = REPO_URL + r"/pull/[1-9][0-9]*"
 METHODS = ("squash", "merge", "rebase")
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
@@ -88,7 +89,21 @@ def one_line(value):
 
 def name_ok(value):
     """프로젝트 이름. brief의 `project:`와 글자 그대로 견준다."""
-    return one_line(value) and not re.search(r"[ /|]", value)
+    return one_line(value) and not re.search(r"[ /|<>]", value)
+
+
+def branch_ok(value):
+    """git이 브랜치 이름으로 받는 것만. 조각마다 글자나 숫자로 시작하고, `..`과 조각 끝의 `.`·`.lock`이 없다."""
+    return (isinstance(value, str) and re.fullmatch(rf"{SEG}(/{SEG})*", value) is not None and ".." not in value
+            and not any(part.endswith((".", ".lock")) for part in value.split("/")))
+
+
+def command_ok(value):
+    """한 줄이고 따옴표가 닫힌 명령인가. 실행하지 않고 글자만 본다."""
+    try:
+        return one_line(value) and bool(shlex.split(value))
+    except ValueError:
+        return False
 
 
 def stamp_ok(value):
@@ -105,8 +120,8 @@ def shaped(pattern):
 
 # auto.json의 칸과 값. 칸이 모자라도 남아도 틀린 것이다
 AUTO_RULE = {"since": stamp_ok, "repo": lambda v: shaped(REPO_URL)(v) and not v.endswith(".git"),
-             "base": shaped(r"[A-Za-z0-9][A-Za-z0-9._/-]*"), "method": lambda v: isinstance(v, str) and v in METHODS,
-             "test": one_line, "said": one_line}
+             "base": branch_ok, "method": lambda v: isinstance(v, str) and v in METHODS,
+             "test": command_ok, "said": one_line}
 AUTO_GRANT = {"project": name_ok, "url": shaped(PR_URL), "head": shaped(r"[0-9a-f]{40}"), "at": stamp_ok}
 
 
@@ -130,6 +145,8 @@ def auto_problem(data):
                 return f"{where}: {'·'.join(wrong)} 칸의 값이 틀렸다"
             if group == "grants" and item["project"] not in data["projects"]:
                 return f"{where}: 켜지 않은 프로젝트의 승인이다"
+            if group == "grants" and not item["url"].lower().startswith(data["projects"][item["project"]]["repo"].lower() + "/pull/"):
+                return f"{where}: 켠 저장소 밖의 PR이다"
     return None
 
 
@@ -161,9 +178,10 @@ def read_auto(home):
     return (empty, why) if why else (data, None)
 
 
-def rollback_failed(home, project):
-    """그 프로젝트에서 '롤백 실패'로 사람을 기다리는 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다.
-    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다. 있는데 읽지 못했거나 글자가 깨진 결과도 멈춤으로 본다.
+def stopped(home, project):
+    """그 프로젝트에서 사람을 기다리거나(needs-human. 롤백 실패가 이것으로 온다) 결과를 읽지 못한 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다.
+    '롤백 실패'라는 글자를 찾지 않는다. 그 글자가 잘리거나 깨져도 멈춤이 풀리지 않게, needs-human이면 무엇이든 멈춘다.
+    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다. 비었거나, 글자가 깨졌거나, RESULT를 읽지 못한 결과도 멈춤이다.
     brief를 읽지 못했거나 글자가 깨져 어느 프로젝트의 작업인지 믿을 수 없으면 이 프로젝트의 것으로 본다."""
     found, root = [], home / "tasks"
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
@@ -177,8 +195,7 @@ def rollback_failed(home, project):
             body = read(folder / place)
             if body is None:
                 continue
-            result = read_result(body)
-            if not body or BAD in body or (result["RESULT"] == "needs-human" and "롤백 실패" in result.get("HUMAN", "")):
+            if not body or BAD in body or read_result(body)["RESULT"] in ("needs-human", "broken"):
                 found.append(folder.name)
                 break
     return found
@@ -307,8 +324,8 @@ def board(home, today):
     if why:
         warn.append(f"{AUTO_FILE}: {why}. 묻지 않고 하는 머지는 모두 꺼진 것으로 본다")
     for name, rule in auto["projects"].items():
-        stuck = rollback_failed(home, name)
-        noted = f", {short(stuck[0], 40)}의 롤백 실패가 풀릴 때까지 멈춤" if stuck else ""
+        stuck = stopped(home, name)
+        noted = f", {short(stuck[0], 40)}이(가) 사람을 기다리거나 결과를 읽지 못해 풀릴 때까지 멈춤" if stuck else ""
         out.append(f"묻지 않고: {short(name, 40)} merge → {rule['base']} ({rule['since']} 켬, 머지 뒤 시험: {short(rule['test'], 80)}{noted})")
     out.append(f"== 지금 볼 것 ({len(top)})")
     out += [f"  {n}. {line_of(i)}" for n, i in enumerate(top, 1)] or ["  없음"]

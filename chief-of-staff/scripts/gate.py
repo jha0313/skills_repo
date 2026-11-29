@@ -4,15 +4,15 @@
 
   gh pr view <URL> --json state,isDraft,url,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,statusCheckRollup,files,changedFiles > pr.json
   gate.py --task <id> --pr pr.json --reviewed <리뷰한 커밋> --review <판정 파일> --blocking 0 --irreversible no
-  gate.py --task <id> --still-on --url <PR URL> --head <head 커밋>
+  gate.py --task <id> --still-on --grant <승인의 지문>
 
 --pr           gh가 낸 PR JSON 파일(`-`는 표준 입력). 방금 읽은 것을 준다
---reviewed     리뷰어가 본 head 커밋(7자 이상). 지금 head와 다르면 기준 브랜치만 합친 것인지 본다
+--reviewed     리뷰어가 본 head 커밋(40자 전체). 지금 head와 다르면 기준 브랜치만 합친 것인지 본다
 --review       리뷰 판정 원문 파일. --blocking은 거기 남은 막는 지적 수
 --irreversible 되돌릴 수 없는 변경(DB·비밀값·환경 변수·결제)이 있나. diff를 읽고 yes | no로 답한다
 --repo         커밋을 비교할 저장소(기본은 brief의 workspace)
---still-on     작업자가 실행 직전에 돌린다. 아직 켜져 있고, 멈춤이 없고, 이 작업의 이 PR·이 head에 승인이 적혀 있는지만 본다.
-               auto.py grant가 낸 명령 그대로 돌린다
+--still-on     작업자가 실행 직전에 돌린다. 아직 켜져 있고, 멈춤이 없고, 줄을 낼 때의 승인과 켠 값이 그대로인지만 본다.
+               auto.py grant가 낸 명령 그대로 돌린다(--grant는 켠 값과 승인 한 건의 지문)
 
 종료 코드 0은 모든 조건이 "예"다. 1은 하나라도 "아니오"다. 고치게 하거나 사용자에게 묻는다. 2는 입력을 읽지 못한 것이다.
 권한은 상태 폴더의 auto.json에서만 읽는다(auto.py가 쓴다). 파일이 없거나, 읽지 못하거나, 칸이 모자라면 늘 1이다.
@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inbox  # noqa: E402
 
 PASSED, NOT_RUN = ("SUCCESS",), ("NEUTRAL", "SKIPPED")
-SHA = r"[0-9a-f]{7,40}"
+SHA = r"[0-9a-f]{40}"
 MERGE_READY = ("CLEAN", "HAS_HOOKS")  # 보호 규칙이 막거나(BLOCKED) 뒤처졌거나(BEHIND) 검사가 안 끝났으면 아니다
 # 이름만 보고 거르는 것이다. 통과해도 --irreversible의 답은 따로 받는다
 RISKY = re.compile(r"(^|/)(migrations?|migrate)(/|$)|\.sql$|(^|/)schema(\.|/|$)|(^|/)\.env|(^|/)secrets?(/|\.|$)"
@@ -41,9 +41,9 @@ RISKY = re.compile(r"(^|/)(migrations?|migrate)(/|$)|\.sql$|(^|/)schema(\.|/|$)|
 GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
 
-def same(a, b):
-    """둘 다 커밋 해시(7자 이상)이고 한쪽이 다른 쪽의 앞부분인가."""
-    return all(re.fullmatch(SHA, x or "") for x in (a, b)) and (a.startswith(b) or b.startswith(a))
+def stamp(rule, grant):
+    """켠 값과 승인 한 건의 지문. brief 줄의 직전 확인에 들어간다. 켠 값이나 승인이 하나라도 달라지면 달라진다."""
+    return hashlib.sha256(json.dumps([rule, grant], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def change_id(repo, base, commit):
@@ -83,15 +83,17 @@ def checks_green(rollup):
 
 def same_change(args, head, pr):
     """리뷰한 커밋에서 지금 head로 바뀐 것이 기준 브랜치만 합친 것인가. → (같은가, 설명)."""
-    pr_head, seen = str(pr.get("headRefOid") or ""), args.reviewed
-    if same(pr_head, seen or ""):
+    pr_head, seen = str(pr.get("headRefOid") or ""), args.reviewed or ""
+    if not re.fullmatch(SHA, seen):   # 줄여 적은 해시는 앞부분만 같은 다른 커밋일 수 있다
+        return False, "리뷰한 커밋을 40자 전체로 주지 않았다"
+    if seen == pr_head:
         return True, f"그 커밋이 지금 head {pr_head[:7]}와 같다"
     repo, base = args.repo or head.get("workspace", ""), str(pr.get("baseRefOid") or "")
     ids = [None, None]
-    if repo and all(re.fullmatch(SHA, c or "") for c in (base, seen, pr_head)):
+    if repo and all(re.fullmatch(SHA, c) for c in (base, pr_head)):
         ids = [change_id(repo, base, c) for c in (seen, pr_head)]
     ok = bool(ids[0]) and ids[0] == ids[1]
-    return ok, f"head가 {(seen or '?')[:7]} → {pr_head[:7] or '?'}로 바뀌었고 " + (
+    return ok, f"head가 {seen[:7]} → {pr_head[:7] or '?'}로 바뀌었고 " + (
         "기준 브랜치에서 갈라진 뒤 바뀐 파일과 그 내용이 모두 같다(기준 브랜치만 합쳤다)" if ok else "변경이 다르거나 재지 못했다")
 
 
@@ -100,23 +102,29 @@ def judge(args, home, pr):
     out, folder = [], home / "tasks" / args.task
     add = lambda ok, name, detail: out.append((bool(ok), name, detail))  # noqa: E731
 
-    head = inbox.read_brief(inbox.read(folder / "brief.md") or "")
+    try:
+        raw = (folder / "brief.md").read_bytes()
+    except OSError:
+        raw = b""
+    head = inbox.read_brief(inbox.clean(raw))
     project = head.get("project", "")
+    hidden = inbox.read_brief(raw.decode("utf-8-sig", "replace")).get("project", "") != project   # 주석을 지우기 전과 뒤의 이름이 다르다
     auto, why = inbox.read_auto(home)
-    rule = auto["projects"].get(project)
+    rule = None if hidden else auto["projects"].get(project)
     add(rule, "켜짐", f"{inbox.AUTO_FILE}을 읽지 못해 모두 꺼진 것으로 본다({why})" if why else
+        "brief의 project 줄에 주석이 끼어 있어 어느 프로젝트인지 믿을 수 없다" if hidden else
         f"{project}, 켠 때 {rule['since']}, 머지 뒤 시험: {inbox.short(rule['test'], 120)}" if rule else
         f"{inbox.short(project, 40) or '?'}은(는) {inbox.AUTO_FILE}에 켜져 있지 않다")
     rule = rule or {}
-    stuck = inbox.rollback_failed(home, project)
-    add(not stuck, "멈춤 없음", f"작업 {inbox.short(', '.join(stuck), 80)}의 롤백 실패가 풀리지 않았다. 사용자가 답할 때까지 묻지 않고 하지 않는다"
-        if stuck else "이 프로젝트에 풀리지 않은 롤백 실패가 없다")
+    stuck = inbox.stopped(home, project)
+    add(not stuck, "멈춤 없음", f"작업 {inbox.short(', '.join(stuck), 80)}이(가) 사람을 기다리거나(needs-human) 결과를 읽지 못한다. 풀릴 때까지 묻지 않고 하지 않는다"
+        if stuck else "이 프로젝트에 사람을 기다리거나 결과를 읽지 못한 열린 작업이 없다")
     v = {"project": project, "since": rule.get("since", ""), "test": rule.get("test", ""), "base": rule.get("base", "")}
-    if args.still_on:   # 승인은 auto.py grant가 적는다. 끄거나 다시 켜면 지워지고, 새로 판정받으면 새 head의 것으로 바뀐다
+    if args.still_on:   # 승인은 auto.py grant가 적는다. 끄거나 다시 켜면 지워지고, 새로 판정받으면 새것으로 바뀐다
         grant = auto["grants"].get(args.task)
-        mine = bool(grant) and (grant["project"], grant["url"], grant["head"]) == (project, args.url, args.head)
-        add(mine, "승인", f"{inbox.AUTO_FILE}에 이 작업의 승인이 이 PR·이 head로 적혀 있다({grant['at']})" if mine else
-            f"{inbox.AUTO_FILE}에 이 작업의 승인이 없거나 다른 PR·head의 것이다(끈 뒤이거나, 다시 켰거나, 새로 판정받았다)")
+        mine = bool(grant) and bool(rule) and grant["project"] == project and args.grant == stamp(rule, grant)
+        add(mine, "승인", f"{inbox.AUTO_FILE}의 켠 값과 이 작업의 승인({grant['at']}, head {grant['head'][:7]})이 줄을 낼 때 그대로다" if mine else
+            f"{inbox.AUTO_FILE}에 이 작업의 승인이 없거나 줄을 낸 뒤에 달라졌다(껐거나, 다시 켰거나, 새로 판정받았다). 이 줄로는 하지 않는다")
         return out, v
 
     try:   # 한 번 읽은 바이트에서 지문과 내용을 함께 구한다
@@ -220,11 +228,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="켜 둔 프로젝트의 머지를 묻지 않고 해도 되는지 조건을 확인한다(읽기만).")
     options(parser)
     parser.add_argument("--still-on", action="store_true", help="실행 직전 확인. 아직 켜져 있고 승인이 그대로인지만 본다")
-    parser.add_argument("--url", help="(--still-on) 줄에 적힌 PR URL")
-    parser.add_argument("--head", help="(--still-on) 줄에 적힌 head 커밋")
+    parser.add_argument("--grant", help="(--still-on) 줄을 낼 때 켠 값과 승인의 지문. auto.py grant가 낸 명령에 들어 있다")
     args = parser.parse_args(argv)
-    if args.still_on and not (args.url and args.head):
-        parser.error("--still-on에는 --url과 --head가 있어야 한다")
+    if args.still_on and not args.grant:
+        parser.error("--still-on에는 --grant가 있어야 한다")
     if not args.still_on and not args.pr:
         parser.error("--pr이 있어야 한다")
     code, _, _ = check(args)
