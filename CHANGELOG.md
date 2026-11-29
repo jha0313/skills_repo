@@ -2,6 +2,8 @@
 
 ## 미정 — chief-of-staff 0.3
 
+- `chief-of-staff` — 상태 줄이 남긴 `usage-statusline.json`의 원본 `rate_limits`를 읽는다. `--statusline-file`·`CHIEF_OF_STAFF_USAGE_FILE`로 경로를 바꾸며 사용량 캐시와 창마다 받은 시각을 비교한다. 60분 넘은 로컬 값은 버리고 까닭을 낸다. `--refresh`는 두 로컬 출처가 모두 문턱보다 오래됐을 때만 Claude를 부른다. `--line`에 출처·나이, Fable에는 별도 출처·나이를 보인다. 상태 줄에 넣을 표준 Node 모듈 예시(원자적 저장·30초 간격·오류 격리)와 가짜 HOME·CLI 테스트를 더했다. 사용자 설정은 자동 수정하지 않는다.
+
 - `chief-of-staff` — 모든 난이도에 Claude·GPT 후보를 두고 주간 상태·초기화 예상 잔량·현재 잔량을 비교한다. high를 Claude에 고정하던 분기를 없앴다. `routing.json`의 기존 Codex 모델 칸과 난이도별 후보 설정, 양쪽 후보·선정 이유 출력, 작성 공급자를 지정하는 독립 리뷰를 지원한다. `--usage` 생략 시 로컬 `usage.py`를 자동 읽고 실패·모름은 첫 줄 경고와 복구 명령, 가벼운 후보로 처리한다. Codex ship 인자는 `--approve-for-me`와 충돌하던 `-s workspace-write`를 빼고 결과 폴더 제한을 유지한다.
 
 **더함**

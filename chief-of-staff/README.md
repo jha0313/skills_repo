@@ -96,7 +96,7 @@ python3 -I chief-of-staff/scripts/usage.py --herdr-agent <Claude 세션> \
 - **강제하지 못한다.** 규칙을 적은 지침이다. 에이전트가 어기면 막을 훅이 없고, 승인 기록은 잘못 적용하는 실수를 줄일 뿐 위조를 막지 못한다. 호스트의 권한 확인과 브랜치 보호를 켜 두고 쓴다.
 - 작업자를 지켜보거나 알림을 보내지 않는다. 죽은 작업자는 다음에 보고판을 볼 때 확인한다.
 - 보고판은 작업자가 실제로 도는지, PR이 실제로 머지됐는지 모른다. 파일에 적힌 것만 읽는다.
-- 사용량은 화면, Claude Code가 받아 둔 값(`~/.claude.json`), 세션 기록에 있는 값만 읽는다. 받아 둔 값은 받은 시각과 함께 내고(`usage.py --line`의 `N시간 전 값`), 없거나 Codex를 한동안 안 썼으면 모르는 값으로 두고 기본 표를 따른다. `--refresh <분>`을 주면 받아 둔 값이 그보다 오래됐을 때 `claude -p /usage`(모델 호출 없음)와 `codex app-server`가 각자의 로그인으로 지금 값을 받아 온다(몇 초). 리셋권은 Codex는 장 수와 첫 만료까지, Claude는 안 쓴 것이 있는지(Claude Code가 확인해 둔 때만)까지만 읽는다. Claude 리셋권 장 수와 언제 채워지는지는 Settings > Usage에서 본다. 리셋권을 쓰는 명령은 부르지 않는다.
+- 사용량은 화면, 상태 줄 원본 파일, Claude Code가 받아 둔 값(`~/.claude.json`), 세션 기록에서 읽는다. 상태 줄 파일과 캐시는 창마다 더 최근 값을 쓰고, 60분 넘으면 버린다. `usage.py --line`에 출처와 `N분 전 값`을 함께 낸다. 파일 기본값은 `<상태>/usage-statusline.json`이며 `--statusline-file`·`CHIEF_OF_STAFF_USAGE_FILE`로 바꾼다. 파일을 쓰는 Node 조각과 삽입 위치는 [routing.md](references/routing.md#상태-줄-원본을-파일로-남기기)에 있다(자동 설치하지 않음). Fable은 기존 화면·캐시에 있는 값만 읽는다. `--refresh <분>`은 두 로컬 출처 모두 그보다 오래됐거나 쓸 값이 없을 때만 `claude -p /usage`를 부른다. Codex는 기존 조건대로 `codex app-server`에서 받는다. 리셋권은 Codex는 장 수와 첫 만료까지, Claude는 안 쓴 것이 있는지(Claude Code가 확인해 둔 때만)까지만 읽는다. Claude 리셋권 장 수와 언제 채워지는지는 Settings > Usage에서 본다. 리셋권을 쓰는 명령은 부르지 않는다.
 - 여러 컴퓨터나 여러 사람이 상태를 나눠 쓰는 것은 고려하지 않았다. 비서실장 세션은 한 번에 하나만 연다.
 - 상태 폴더에 요청과 답의 원문이 평문으로 남는다. 비밀값은 가려 적으라고 지시하지만 자동으로 걸러 주지는 않는다.
 
