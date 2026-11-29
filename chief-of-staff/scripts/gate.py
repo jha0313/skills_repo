@@ -7,7 +7,7 @@
   gate.py --task <id> --still-on --grant <승인의 지문>
 
 --pr           gh가 낸 PR JSON 파일(`-`는 표준 입력). 방금 읽은 것을 준다
---reviewed     리뷰어가 본 head 커밋(40자 전체). 지금 head와 다르면 기준 브랜치만 합친 것인지 본다
+--reviewed     리뷰어가 본 head 커밋(40자 전체). 지금 head와 다르면 머지 방식이 squash이고 기준 브랜치만 합친 것인지 본다
 --review       리뷰 판정 원문 파일. --blocking은 거기 남은 막는 지적 수
 --irreversible 되돌릴 수 없는 변경(DB·비밀값·환경 변수·결제)이 있나. diff를 읽고 yes | no로 답한다
 --repo         커밋을 비교할 저장소(기본은 brief의 workspace)
@@ -179,7 +179,8 @@ def judge(args, home, pr):
     how = f"--{rule.get('method', '')}"
     v["command"] = f"gh pr merge {v['url']} --match-head-commit {pr_head} {how}"
     v["rollback"] = (f"gh pr revert {v['url']} 로 되돌리는 PR을 만든다(그 PR을 되돌리는 PR이 이미 있으면 만들지도 머지하지도 않고 롤백 실패다). "
-                     f"그 PR에 되돌리는 커밋 하나만 있고 기준 브랜치가 {v['base']}인지 보고(아니면 머지하지 않고 롤백 실패다) head 커밋을 읽어 "
+                     f"그 PR에 되돌리는 커밋 하나만 있고 기준 브랜치가 {v['base']}인지 본다(아니면 머지하지 않고 롤백 실패다). "
+                     "그 PR의 검사가 끝나 머지할 수 있게 될 때까지 기다린 뒤(검사가 실패하면 롤백 실패다) head 커밋을 읽어 "
                      f"gh pr merge <되돌리는 PR URL> --match-head-commit <그 head> {how} 으로 한 번 머지한다. "
                      "머지된 뒤 시험을 한 번 더 돌려 통과해야 되돌린 것이다(통과하지 못하면 롤백 실패다)")
     return out, v

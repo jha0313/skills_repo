@@ -457,7 +457,8 @@ SAID = "머지는 안전하면 묻지 말고 해"
 ON = {"project": "acme-web", "repo": REPO, "base": "main", "method": "squash", "test": "npm run smoke", "said": SAID}
 RULE = {"since": "2026-01-10 09:00", **{k: v for k, v in ON.items() if k != "project"}}
 REVERT = (f"gh pr revert {PR} 로 되돌리는 PR을 만든다(그 PR을 되돌리는 PR이 이미 있으면 만들지도 머지하지도 않고 롤백 실패다). "
-          "그 PR에 되돌리는 커밋 하나만 있고 기준 브랜치가 main인지 보고(아니면 머지하지 않고 롤백 실패다) head 커밋을 읽어 "
+          "그 PR에 되돌리는 커밋 하나만 있고 기준 브랜치가 main인지 본다(아니면 머지하지 않고 롤백 실패다). "
+          "그 PR의 검사가 끝나 머지할 수 있게 될 때까지 기다린 뒤(검사가 실패하면 롤백 실패다) head 커밋을 읽어 "
           "gh pr merge <되돌리는 PR URL> --match-head-commit <그 head> --squash 으로 한 번 머지한다. "
           "머지된 뒤 시험을 한 번 더 돌려 통과해야 되돌린 것이다(통과하지 못하면 롤백 실패다)")
 HUMAN = "RESULT: needs-human\nHUMAN: 롤백 실패. PR #11이 main에 머지된 채다\n"
@@ -641,11 +642,12 @@ class Auto(Base):
         yield from (rule(repo=v) for v in (REPO + "/", REPO + ".git", REPO.replace("https", "http"), REPO + "/pull/12", "https://github.com/example", "", None,
                                            REPO + "\n", REPO.replace("acme", "acmé"), ["x"],
                                            "https://git..example/team/repo", "https://github.com./example/acme-web", "https://github-.com/example/acme-web",
-                                           "https://github.com/exa..mple/acme-web"))   # 빈 조각이 낀 호스트와 `..`
+                                           "https://github.com/exa..mple/acme-web", "https://" + "a" * 64 + ".example/team/repo",
+                                           "https://" + ".".join(["a" * 60] * 5) + "/team/repo"))   # 빈 조각이 낀 호스트와 `..`, 너무 긴 호스트
         yield from (rule(base=v) for v in ("", "main branch", "-main", "main\n", None, "메인", "main..old", "release//x", "main/", "main.lock", "release/.x", "main.", "a@{b", "HEAD"))   # git이 받지 않는 이름
         yield from (rule(method=v) for v in ("", "admin", "squash --admin", None, ["squash"]))
         yield from (rule(test=v) for v in ("", " npm run smoke", "npm run smoke\n", "npm run smoke\nrm -rf x", "npm run\x0bsmoke", "npm run\x00smoke", "npm\u2028run", "npm\u00a0run",
-                                           "npm run sm\ufffdke", "npm\u200brun", None, ["npm"], 1, "npm run 'smoke", 'echo "x', "if true; then echo ok", "echo $("))   # 닫히지 않은 따옴표, 셸의 구문 오류
+                                           "npm run sm\ufffdke", "npm\u200brun", None, ["npm"], 1, "npm run 'smoke", 'echo "x', "if true; then echo ok", "echo $(", "# smoke", "#"))   # 닫히지 않은 따옴표, 셸의 구문 오류, 주석뿐이라 돌릴 것이 없는 줄
         yield from (rule(said=v) for v in ("", " ", "켜\n줘", None))
         yield from (grant(project=v) for v in ("demo-api", "", None))   # 켜지 않은 프로젝트의 승인
         yield from (grant(url=v) for v in (REPO, PR + "/files", PR + " --admin", PR.replace("12", "١٢"), None,
@@ -1081,7 +1083,9 @@ class AutoDocs(unittest.TestCase):
         limits = top.split("**알고 두는 한계.**")[1]   # 막지 않기로 한 것은 숨기지 않고 첫머리에 적는다
         for need in ("머지한 뒤 작업자가 끊기면", "시험과 되돌리기가 저절로 이어지지 않는다", "사람이 볼 때까지 머지된 판이 그대로 나가 있다",
                      "사람이 따로 머지하면", "켠 뒤에 그 저장소에 더해진 자동화", "다시 확인하지 않는다",
-                     "`project:` 줄이 이름 가운데에서 잘려 다른 온전한 이름으로 읽히면", "머지 뒤 시험이 잡지 못하는 문제는 그대로 나간다"):
+                     "`project:` 줄이 이름 가운데에서 잘려 다른 온전한 이름으로 읽히면", "머지 뒤 시험이 잡지 못하는 문제는 그대로 나간다",
+                     "머지를 요청한 뒤(머지 큐에 접수된 뒤)", "접수된 요청은 취소되지 않는다", "끄기(`auto.py off`)도 이미 접수된 요청을 취소하지 않는다",
+                     "그 PR이 나중에 머지되면 시험도 되돌리기도 거치지 않는다"):
             self.assertIn(need, limits)
         self.assertIn("`auto.json`: 묻지 않고 하는 머지를 켠 프로젝트와 승인(`auto.py`만 쓴다. 기본은 없다)", self.read("SKILL.md"))
 
@@ -1110,6 +1114,10 @@ class AutoDocs(unittest.TestCase):
                      "- 서브모듈(`.gitmodules`)", "- git 훅(", "`post-checkout`", "`core.hooksPath`",
                      "- 머지나 PR(열림·머지)에 걸려 밖으로 무엇을 보내거나(메일·메시지) 게시하거나 결제하는 자동화(워크플로, 웹훅)",
                      "기준 브랜치에 머지되면 배포만 하는 자동화는 괜찮다", "켠 뒤에 더해진 것은 다시 확인하지 않는다",
+                     "- 머지 큐를 쓰는 기준 브랜치인데 큐의 머지 방식이 `--method`와 다른 경우", "큐는 명령에 적은 방식이 아니라 큐에 정한 방식으로 머지한다",
+                     "기준 브랜치에 머지 큐가 있으면 큐의 방식과 같아야 한다",
+                     "**머지가 head 브랜치를 지우는 저장소.**", "`gh repo view <저장소> --json deleteBranchOnMerge`", "묻지 않는 머지가 그 원격 브랜치도 지운다",
+                     "그것까지 괜찮다는 말을 `--said`에 받은 뒤에만 켠다", "이미 접수된 머지 요청은 끄기로 취소되지 않는다",
                      "셸이 읽지 못하는 명령(닫히지 않은 따옴표, 구문 오류)은 받지 않는다", "작업자는 머지된 커밋을 꺼낸 작업 공간에서 돌린다",
                      "`/`로 나눈 조각마다 영문자나 숫자로 시작하고 영문자·숫자·`_`·`.`·`-`만 쓴 이름만 받는다", "`HEAD`"):
             self.assertIn(need, on)
@@ -1150,7 +1158,10 @@ class AutoDocs(unittest.TestCase):
         for need in ("`결과: 아직`인 줄만", "`시험:`·`되돌리기:`·`직전 확인:`이 모두 있어야 한다", "`되돌리기:`를 한 번 실행한다",
                      "무엇이 실패했고 무엇을 되돌렸는지", "되돌리면 안 되는 상태면", "더 하지 않고 `needs-human`", "\"롤백 실패\"",
                      "그 줄 바로 아래 들여 쓴 줄", "하나라도 없으면 하지 않는다", "`직전 확인:`의 명령을 돌려 `예`일 때만 한다", "PR이 향하는 기준 브랜치",
-                     "요청이 접수돼 도는 중이면(머지 큐) 끝날 때까지 기다린다", "PR의 검사가 지금도 모두 통과인지도 본다", "명령이 오류를 냈어도 밖의 결과부터 본다",
+                     "요청이 접수돼 도는 중이면(머지 큐) 끝날 때까지 기다린다", "PR의 검사가 지금도 모두 통과인지", "명령이 오류를 냈어도 밖의 결과부터 본다",
+                     "작업 공간에 커밋하지 않은 변경이나 추적하지 않는 파일이 없는지도 본다", "`git status --porcelain`이 빈 출력이어야 한다",
+                     "머지된 커밋을 꺼내도 그 파일로 시험하게 된다", "깨끗하지 않으면 `needs-decision`이다",
+                     "되돌리는 PR의 검사가 도는 중이면 머지를 요청하기 **전에** 끝날 때까지 기다린다", "거절돼 한 번뿐인 머지를 잃는다",
                      "먼저 머지가 밖에 반영됐는지 본다", "그 배포가 끝났는지도 본다",
                      "되돌리는 PR을 만들고 머지하는 것은 이 줄에 적힌 일이라 따로 묻지 않는다", "머지를 요청했으면 다시 요청하지 않고 끝날 때까지 기다린다",
                      "시험은 머지된 결과에서 돌린다", "`git switch --detach <머지 커밋>`", "종료 코드 0이 통과다", "실패한 시험을 다시 돌려 통과로 바꾸지 않는다",
@@ -1158,6 +1169,9 @@ class AutoDocs(unittest.TestCase):
                      "되돌린 뒤의 시험이 통과하지 못했거나", "그 PR을 되돌리는 PR이 이미 있다", "기준 브랜치가 다르다",
                      "고쳐서 다시 머지하지 않는다"):
             self.assertIn(need, worker)
+        self.assertIn("머지가 접수됐지만 아직 열려 있으면 멈춰도 나중에 머지될 수 있으니 그 PR을 사용자에게 알린다", self.read("SKILL.md").split("**승인이 아닌 것:**")[1])
+        self.assertIn("그 PR의 검사가 끝나 머지할 수 있게 될 때까지 기다린 뒤", self.read("scripts/gate.py"))
+        self.assertIn("머지가 저절로 지우는 head 브랜치는 켤 때 받은 말에 들어 있다", self.read("references/auto.md").split("## 켜져 있어도 묻는 것")[1])
         self.assertIn("\"롤백 실패\"나 \"머지 뒤 확인 필요\"면 이어 시키지 않고", self.read("references/dispatch.md").split("## 결과를 받으면")[1].split("## ")[0])
 
     def test_an_interrupted_merge_is_never_resumed(self):
@@ -1238,6 +1252,14 @@ class AutoDocs(unittest.TestCase):
         self.assertRegex(board, r"  1\. pay-fix · acme-web/ship · failed: .*시험이 실패해 되돌렸다")
         self.assertIn("묻지 않고: acme-web merge → main (2026-01-10 09:12 켬", board)
         self.assertIn(head, (root / "state/tasks/pay-fix/review.md").read_text("utf-8"))
+
+    def test_the_descriptions_match_what_the_scripts_do(self):
+        self.assertIn("`sh -n`", inbox.__doc__)   # 보고판도 auto.json의 시험 명령을 셸이 읽을 수 있는지 본다
+        self.assertNotIn("명령을 실행하거나", inbox.__doc__)
+        self.assertIn("머지 방식이 squash이고 기준 브랜치만 합친 것인지 본다", gate.__doc__)
+        self.assertIn("머지 방식이 squash이고 기준 브랜치만 합쳐", (SKILL.parent / "CHANGELOG.md").read_text("utf-8"))
+        rolled = (SKILL / "evals/fixtures/auto/state-rolled/tasks/pay-fix").joinpath("result.md").read_text("utf-8")
+        self.assertEqual(rolled.count("npm run smoke -- --url https://acme.example"), 2)   # 되돌린 뒤의 시험도 켤 때 적은 그 명령이다
 
     def test_templates_carry_the_new_lines(self):
         brief, decisions = self.read("assets/brief.md"), self.read("assets/decisions.md")

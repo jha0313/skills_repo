@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """보고판. 상태 폴더를 읽어 누가 움직일 차례인지 나누고, 지금 볼 것 3개를 고른다.
 
-읽기만 한다. 파일을 쓰거나 명령을 실행하거나 네트워크를 쓰지 않는다.
+읽기만 한다. 파일을 쓰거나 네트워크를 쓰지 않는다. 돌리는 명령은 auto.json에 적힌 시험 명령을 셸이 읽을 수 있는지 보는 `sh -n` 하나다(읽기만 하고 실행하지 않는다).
 정렬: 사람 차례 → 마감(7일 이내, 지난 것 먼저) → 막힌 것 → focus.md 우선순위.
 """
 import argparse
@@ -23,7 +23,7 @@ AUTO_FILE = "auto.json"   # 묻지 않고 하는 머지를 켠 프로젝트와 g
 BAD = "\ufffd"       # 읽지 못한 글자
 TASK_ID = r"[a-z0-9][a-z0-9-]*"
 SEG = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
-LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"   # 호스트 이름의 한 조각
+LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"   # 호스트 이름의 한 조각(63자까지)
 REPO_URL = rf"https://{LABEL}(?:\.{LABEL})*/{SEG}/{SEG}"
 PR_URL = REPO_URL + r"/pull/[1-9][0-9]*"
 METHODS = ("squash", "merge", "rebase")
@@ -101,9 +101,9 @@ def branch_ok(value):
 
 
 def command_ok(value):
-    """한 줄이고 셸이 읽을 수 있는 명령인가(따옴표가 닫혔고 구문 오류가 없다). `sh -n`은 읽기만 하고 실행하지 않는다."""
+    """한 줄이고 셸이 읽을 수 있고 돌릴 것이 있는 명령인가(따옴표가 닫혔고 구문 오류가 없고 주석뿐이 아니다). `sh -n`은 읽기만 하고 실행하지 않는다."""
     try:
-        return (one_line(value) and bool(shlex.split(value))
+        return (one_line(value) and bool(shlex.split(value, comments=True))
                 and subprocess.run(["sh", "-n", "-c", value], capture_output=True, timeout=10).returncode == 0)
     except (ValueError, OSError, subprocess.SubprocessError):
         return False
@@ -122,7 +122,7 @@ def shaped(pattern):
 
 
 # auto.json의 칸과 값. 칸이 모자라도 남아도 틀린 것이다
-AUTO_RULE = {"since": stamp_ok, "repo": lambda v: shaped(REPO_URL)(v) and not v.endswith(".git") and ".." not in v,
+AUTO_RULE = {"since": stamp_ok, "repo": lambda v: shaped(REPO_URL)(v) and not v.endswith(".git") and ".." not in v and len(v.split("/")[2]) <= 253,
              "base": branch_ok, "method": lambda v: isinstance(v, str) and v in METHODS,
              "test": command_ok, "said": one_line}
 AUTO_GRANT = {"project": name_ok, "url": shaped(PR_URL), "head": shaped(r"[0-9a-f]{40}"), "at": stamp_ok,
