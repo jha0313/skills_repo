@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""작업 하나를 어느 공급자·모델·effort로 보낼지 정한다. 표준 라이브러리만, 읽기 전용, 네트워크 없음.
+"""작업 하나를 어느 공급자·모델·effort로 보낼지 정한다. 표준 라이브러리만, 네트워크 없음.
+쓰는 것은 하나다: --task를 주면 판정 한 줄을 상태 폴더의 routing.log에 덧붙인다(--no-log면 쓰지 않는다). 적지 못하면 판정도 내지 않는다.
 
-  usage.py --herdr-agent <Claude 세션> | route.py --kind ship --level mid --task <id> --workspace <작업 공간> --usage -
+  usage.py --herdr-agent <Claude 세션> | route.py --kind ship --risky no --design no --verify no --unknown-cause no \
+      --scoped yes --rote no --task <id> --workspace <작업 공간> --usage -
   route.py --kind scout --level high --other-eyes --usage usage.json --json
+  route.py --stats --days 7 --usage usage.json
 
 --kind   ship | run | scout
---level  high(머지·보안·돈·설계·검증처럼 틀리면 비싼 일) | mid(보통 구현) | low(조사·대조·기계적 수정·반복)
+난이도는 물음 여섯 개의 답(yes | no)으로 정한다. 위에서부터 처음 맞는 줄이다.
+  --risky(머지·배포·게시·삭제·돈·보안이 걸렸나) --design(설계인가) --verify(다른 작업자의 결과를 검증하나)
+  --unknown-cause(원인을 모르는 버그인가) 가운데 하나라도 yes → high
+  --rote(조사·대조·기계적 수정·반복인가) yes → low
+  --scoped(범위가 정해졌나) yes → mid, no → high
+--level  high | mid | low를 직접 준다. 물음과 함께 쓰지 못하고, 기록에 "직접 고름"이 남는다
+--stats  routing.log에서 공급자·모델별 건수와 비율을 낸다(--days N, 기본 7). 판정하지 않는다
 --other-eyes  Claude가 만든 것을 다른 공급자가 독립으로 봐야 할 때
 --urgent      오늘 안에 끝나야 할 때. 리셋권을 물을지 판단할 때만 쓴다
 --usage  usage.py가 낸 JSON 파일(`-`는 표준 입력). 없으면 사용량을 모르는 것으로 본다
@@ -39,6 +48,10 @@ WEEK_H = 168
 MAX_WINDOW_H = 192  # 주간 창이라 할 수 있는 가장 긴 길이
 SNAPSHOT_MAX_MIN = 60  # usage.py를 돌린 지 이보다 오래됐으면 다시 읽게 한다
 MEM_MIN_FREE = 30  # 빈 메모리가 이보다 낮으면 새 작업자를 띄우지 않는다(%)
+LEAN_WINDOW = 10  # 기울었는지 볼 최근 작업 수(리뷰 제외). 하루 이틀 치다
+LEAN_MIN = 2      # 그 가운데 Codex가 이보다 적으면 mid·low를 Codex로 보낸다
+STATS_DAYS = 7    # --stats가 보는 기본 기간. 주간 한도의 창과 같다
+QUESTIONS = ("risky", "design", "verify", "unknown_cause", "scoped", "rote")
 
 KINDS, LEVELS = ("ship", "run", "scout"), ("high", "mid", "low")
 BASE = {  # level → kind → (Claude 별칭, effort)
@@ -114,8 +127,23 @@ def pace(pool):
     return "ok", f"{used:.0f}% 사용, 이 속도면 초기화 때 {at_reset:.0f}%"
 
 
-def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elapsed_h=0.0, not_model=None):
-    """→ {"provider", "model", "effort", "role", "why", "state", "detail", "reset", "spawn", "spawn_why", "how"}."""
+def level_of(answers):
+    """물음 여섯 개의 답 → (level, 까닭). 위에서부터 처음 맞는 줄."""
+    words = {"risky": "머지·배포·게시·삭제·돈·보안이 걸렸다", "design": "설계다", "verify": "다른 작업자의 결과를 검증한다",
+             "unknown_cause": "원인을 모르는 버그다"}
+    for key, word in words.items():
+        if answers[key]:
+            return "high", f"{word} → high"
+    if answers["rote"]:
+        return "low", "조사·대조·기계적 수정·반복이다 → low"
+    if answers["scoped"]:
+        return "mid", "범위가 정해진 일이다 → mid"
+    return "high", "범위가 정해지지 않았다 → high"
+
+
+def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elapsed_h=0.0, not_model=None, recent=None):
+    """→ {"provider", "model", "effort", "role", "why", "state", "detail", "reset", "spawn", "spawn_why", "how"}.
+    recent는 최근 작업(리뷰 제외)을 보낸 공급자 목록이다. 새것이 뒤에 온다."""
     if not isinstance(usage, dict):
         raise BadUsage("사용량이 JSON 객체가 아님")
     pools = {k: clean(usage.get(k), k, elapsed_h) for k in NAME}
@@ -177,6 +205,10 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
             return out("codex", effort="high", role="build")
         if state["codex"] == "spare" and state["claude"] != "spare":
             why.append(f"Codex가 남는다({detail['codex']}). 구독을 다 쓰도록 이 일은 Codex로 보낸다")
+            return out("codex", effort="high", role="build")
+        last = list(recent or [])[-LEAN_WINDOW:]
+        if len(last) == LEAN_WINDOW and last.count("codex") < LEAN_MIN:
+            why.append(f"최근 {LEAN_WINDOW}건 가운데 Codex가 {last.count('codex')}건뿐이다. 한쪽으로 기울지 않게 이 일은 Codex로 보낸다")
             return out("codex", effort="high", role="build")
 
     model, effort = BASE[level][kind]
@@ -247,6 +279,7 @@ def render(result, args, preview):
         if result["how"] == "subagent":
             lines.append("띄우는 방식: 호스트의 Claude subagent만. Claude CLI가 없어 herdr 세션으로는 못 띄운다. "
                          "호스트가 Claude가 아니면 --without claude로 다시 돌린다")
+    lines.append(f"난이도: {result['level']} ({result['level_by']})")
     lines.append("이유: " + " → ".join(result["why"]))
     lines.append("한도: " + " · ".join(f"{NAME[k]} {WORD[result['state'][k]]}" for k in NAME))
     yes = {True: "예. ", False: "아니오. ", None: ""}[result["spawn"]]
@@ -312,6 +345,84 @@ def fresh(at, now=None):
     return max(minutes, 0.0) / 60
 
 
+def read_log(path):
+    """routing.log → (줄 목록, 읽지 못한 줄 수). 없으면 빈 목록."""
+    rows, bad = [], 0
+    try:
+        lines = Path(path).read_text("utf-8").splitlines()
+    except FileNotFoundError:
+        return rows, bad
+    except (OSError, ValueError):
+        return rows, 1
+    for line in lines:
+        try:
+            row = json.loads(line)
+            dt.datetime.fromisoformat(row["at"])
+            if not isinstance(row["task"], str):
+                raise ValueError
+            rows.append(row)
+        except (ValueError, KeyError, TypeError):
+            bad += bool(line.strip())
+    return rows, bad
+
+
+def latest(rows, skip=None):
+    """작업마다 마지막 판정 하나만. 같은 작업을 다시 재도 한 건이다. 판정한 순서로 돌려준다."""
+    last = {}
+    for n, row in enumerate(rows):
+        if row["task"] != skip:
+            last[row["task"]] = (n, row)
+    return [row for _, row in sorted(last.values(), key=lambda x: x[0])]
+
+
+def recent_providers(rows, task):
+    """기울기 규칙이 보는 것: 이 작업을 뺀 최근 작업 가운데 띄워도 된다고 나왔고 리뷰가 아닌 것의 공급자.
+    띄우지 못했거나 띄울지 정하지 못한 판정, 독립 리뷰(--not-model로 다른 모델이 대신 본 것 포함)는 세지 않는다."""
+    return [r.get("provider") for r in latest(rows, skip=task)
+            if r.get("provider") in ("claude", "codex") and r.get("role") != "review" and not r.get("other_eyes") and not r.get("not_model") and r.get("spawn") is True]
+
+
+def stats(rows, bad, days, now, limits, path):
+    since = now - dt.timedelta(days=days)
+
+    def when(row):
+        at = dt.datetime.fromisoformat(row["at"])
+        return at.astimezone() if at.tzinfo is None else at
+
+    tasks = latest([r for r in rows if when(r) >= since])
+    out = [f"라우팅 기록: {path} · 최근 {days}일 · 작업 {len(tasks)}개" + (f" · 읽지 못한 줄 {bad}개" if bad else "")]
+    if not tasks:
+        return "\n".join(out + ["기록이 없다. route.py에 --task를 줘서 판정하면 쌓인다"])
+
+    def share(count):
+        return f"{count}건 {round(count * 100 / len(tasks))}%"
+
+    def where(r):  # 띄우지 못한 판정은 보낸 것으로 세지 않는다. 기울기 규칙이 세는 것과 같다
+        if not r.get("provider"):
+            return None, "보낼 곳 없음"
+        if r.get("spawn") is not True:  # False는 띄우지 못함, None은 빈 메모리를 읽지 못해 정하지 못함
+            return None, "띄우지 못함" if r.get("spawn") is False else "띄울지 미정"
+        return r["provider"], f"{r['provider']} {r.get('model') or '설정의 기본 모델'} {r.get('effort')}"
+
+    sent = {}
+    for r in tasks:
+        sent[where(r)[1]] = sent.get(where(r)[1], 0) + 1
+    out.append("보낸 곳:")
+    out += [f"  {name}: {share(count)}" for name, count in sorted(sent.items(), key=lambda x: (-x[1], x[0]))]
+    by = {p: sum(where(r)[0] == p for r in tasks) for p in ("claude", "codex")}
+    out.append("공급자: " + " · ".join(f"{p} {share(n)}" for p, n in by.items())
+               + "".join(f" · {name} {share(sent.get(name, 0))}" for name in ("띄우지 못함", "띄울지 미정", "보낼 곳 없음")))
+    levels = " · ".join(f"{lv} {sum(r.get('level') == lv for r in tasks)}" for lv in LEVELS)
+    out.append(f"난이도: {levels} (직접 고름 {sum(r.get('level_by') == '직접 고름' for r in tasks)}건)")
+    last = recent_providers(rows, None)[-LEAN_WINDOW:]
+    lean = len(last) == LEAN_WINDOW and last.count("codex") < LEAN_MIN
+    out.append(f"최근 {len(last)}건(리뷰 제외) 가운데 Codex {last.count('codex')}건: " + (
+        "기울었다. Codex를 쓸 수 있고 빠듯하지 않으면 다음 mid·low는 Codex로 간다" if lean else
+        f"기울기 규칙은 돌지 않는다({LEAN_WINDOW}건이 찼고 Codex가 {LEAN_MIN}건 미만일 때만 돈다)"))
+    out.append(limits)
+    return "\n".join(out)
+
+
 def load_json(path, what):
     try:
         text = sys.stdin.read() if path == "-" else Path(path).read_text("utf-8")
@@ -325,8 +436,10 @@ def load_json(path, what):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="작업을 어느 공급자·모델·effort로 보낼지 정한다.")
-    parser.add_argument("--kind", required=True, choices=KINDS)
-    parser.add_argument("--level", required=True, choices=LEVELS)
+    parser.add_argument("--kind", choices=KINDS)
+    parser.add_argument("--level", choices=LEVELS, help="난이도를 직접 준다. 기록에 '직접 고름'이 남는다")
+    for name in QUESTIONS:
+        parser.add_argument("--" + name.replace("_", "-"), choices=["yes", "no"])
     parser.add_argument("--other-eyes", action="store_true")
     parser.add_argument("--urgent", action="store_true")
     parser.add_argument("--usage")
@@ -337,20 +450,62 @@ def main(argv=None):
     parser.add_argument("--home", default=os.environ.get("CHIEF_OF_STAFF_HOME") or "~/.chief-of-staff", help="상태 폴더")
     parser.add_argument("--now", help="시험용 현재 시각(ISO 8601)")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--no-log", action="store_true", help="routing.log에 적지 않는다(미리 보기)")
+    parser.add_argument("--stats", action="store_true", help="routing.log의 통계만 낸다")
+    parser.add_argument("--days", type=int, default=STATS_DAYS, help="--stats가 볼 날 수")
     args = parser.parse_args(argv)
+
+    home = Path(args.home).expanduser().absolute()  # Codex 인자의 경로는 어디서 띄워도 같아야 한다
+    log = home / "routing.log"
+    usage = load_json(args.usage, "사용량") if args.usage else {}
+    try:
+        now = dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
+    except ValueError:
+        sys.exit("route.py: --now가 시각이 아님")
+    now = now.astimezone() if now.tzinfo is None else now
+    rows, bad = read_log(log)
+
+    if args.stats:
+        if args.days < 1:
+            parser.error("--days는 1 이상")
+        try:
+            if args.usage:
+                pools = {k: clean(usage.get(k), k, fresh(usage.get("at"), args.now)) for k in NAME}
+                limits = "한도(지금): " + " · ".join(f"{NAME[k]} {WORD[pace(pools[k])[0]]}({pace(pools[k])[1]})" for k in NAME)
+            elif rows:
+                limits = f"한도(마지막 판정 {rows[-1]['at']}): " + " · ".join(
+                    f"{NAME[k]} {WORD.get((rows[-1].get('state') or {}).get(k), '모름')}" for k in NAME)
+            else:
+                limits = "한도: 모름. --usage로 usage.py의 출력을 준다"
+        except BadUsage as err:
+            sys.exit(f"route.py: 사용량을 읽지 못함: {err}")
+        print(stats(rows, bad, args.days, now, limits, log))
+        return 0
+
+    if not args.kind:
+        parser.error("--kind가 있어야 한다")
+    given = {name: getattr(args, name) for name in QUESTIONS}
+    if args.level and any(given.values()):
+        parser.error("--level과 물음의 답을 함께 주지 않는다. 하나만 쓴다")
+    if not args.level and not all(given.values()):
+        missing = ", ".join("--" + n.replace("_", "-") for n in QUESTIONS if not given[n])
+        parser.error(f"난이도를 정할 답이 빠졌다: {missing} (yes | no). 직접 고르려면 --level")
     if args.other_eyes and args.kind == "ship":
         parser.error("--other-eyes는 scout와 run에만 쓴다. 독립 리뷰는 고치는 일이 아니다")
-
     if args.task and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.task):
         sys.exit("route.py: --task는 소문자·숫자·하이픈으로 된 작업 id여야 함")
-    home = Path(args.home).expanduser().absolute()  # Codex 인자의 경로는 어디서 띄워도 같아야 한다
-    usage = load_json(args.usage, "사용량") if args.usage else {}
+
+    answers = None if args.level else {name: given[name] == "yes" for name in QUESTIONS}
+    level, level_why = (args.level, f"level을 직접 골랐다({args.level})") if args.level else level_of(answers)
     config = load_json(home / "routing.json", "routing.json") if (home / "routing.json").is_file() else {}
     try:
         elapsed = fresh(usage.get("at"), args.now)
-        result = decide(args.kind, args.level, usage, args.other_eyes, args.urgent, args.without, elapsed, args.not_model)
+        result = decide(args.kind, level, usage, args.other_eyes, args.urgent, args.without, elapsed, args.not_model,
+                        recent_providers(rows, args.task))
     except BadUsage as err:
         sys.exit(f"route.py: 사용량을 읽지 못함: {err}")
+    result["why"].insert(0, level_why)
+    result["level"], result["level_by"] = level, "직접 고름" if args.level else "물음표"
     if result["provider"] == "codex":
         model = config.get("codex_review_model" if result["role"] == "review" else "codex_model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
@@ -364,10 +519,22 @@ def main(argv=None):
     out_dir = str(home / "tasks" / args.task / "out") if args.task else "<상태>/tasks/<id>/out"
     launch_args = launch(result, args.kind, out_dir)
     preview = result["provider"] == "codex" and not args.task
+
+    logged = "적지 않음(--task가 없다)" if not args.task else "적지 않음(--no-log)" if args.no_log else str(log)
+    if args.task and not args.no_log:
+        line = {"at": now.isoformat(timespec="seconds"), "task": args.task, "kind": args.kind, "answers": answers,
+                "level": level, "level_by": result["level_by"], "other_eyes": args.other_eyes, "not_model": args.not_model, "urgent": args.urgent,
+                "state": result["state"], "provider": result["provider"], "model": result["model"], "effort": result["effort"],
+                "role": result["role"], "spawn": result["spawn"], "why": result["why"]}
+        try:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError as err:  # 기록 없는 판정은 통계와 기울기 규칙을 틀리게 한다. 판정을 내지 않는다
+            sys.exit(f"route.py: routing.log에 적지 못함({type(err).__name__}): {log}. 상태 폴더를 확인한다. 띄우지 않고 미리 볼 때는 --no-log")
     if args.json:
-        print(json.dumps({**result, "launch": launch_args, "preview": preview}, ensure_ascii=False))
+        print(json.dumps({**result, "launch": launch_args, "preview": preview, "log": logged}, ensure_ascii=False))
     else:
-        print(render(result, launch_args, preview))
+        print(render(result, launch_args, preview) + f"\n기록: {logged}")
     return 0
 
 
