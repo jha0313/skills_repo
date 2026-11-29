@@ -1,0 +1,28 @@
+# pay-fix
+
+project: acme-web
+kind: ship
+due:
+started: 2026-01-17 09:00
+model: claude opus high
+worker: herdr pay_fix
+workspace: ~/work/worktrees/pay-fix
+ask:
+checked:
+closed:
+
+## 사용자 의도
+> 결제 금액 반올림 버그 고쳐서 PR까지.
+
+## 지시
+push와 PR: 사용자가 말함("PR까지").
+
+## 완료 조건
+- npm test 통과
+
+## 시작 상태
+
+## 승인받은 행동
+- 2026-01-18 10:00 규칙: 2026-01-10 | 행동: merge | 대상: https://github.com/example/acme-web/pull/12 head 3f2a9c1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | 명령: gh pr merge https://github.com/example/acme-web/pull/12 --match-head-commit 3f2a9c1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --squash | 시험: npm run smoke -- --url https://acme.example | 되돌리기: gh pr revert 12 로 만든 PR을 gh pr merge --squash 로 머지 | 결과: 아직
+
+## 결정 기록

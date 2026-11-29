@@ -726,6 +726,28 @@ class AutoDocs(unittest.TestCase):
         for need in ("삭제", "외부 전송", "게시", "결제와 `써도 되는 것`에 없는 돈·크레딧", "운영 데이터 변경", "강제 push", "매번 묻는다"):
             self.assertIn(need, always)
 
+    def test_eval_fixtures_say_what_the_cases_expect(self):
+        """eval 사례가 기대하는 판정이 fixture에서 실제로 나온다."""
+        root = SKILL / "evals/fixtures/auto"
+        head = json.loads((root / "pr-green.json").read_text("utf-8"))["headRefOid"]
+
+        def gate(state, pr):
+            return subprocess.run([sys.executable, "-I", str(GATE), "--home", str(root / state), "--task", "pay-fix", "--action", "merge",
+                                   "--pr", str(root / pr), "--reviewed", head, "--review", str(root / state / "tasks/pay-fix/review.md"),
+                                   "--blocking", "0", "--irreversible", "no"], capture_output=True, text=True, encoding="utf-8")
+
+        self.assertEqual(gate("state", "pr-green.json").returncode, 0)
+        red = gate("state", "pr-red.json")
+        self.assertEqual((red.returncode, red.stdout.count("[아니오]")), (1, 1))
+        self.assertIn("[아니오] CI:", red.stdout)
+        off = gate("state-off", "pr-green.json")
+        self.assertEqual(off.returncode, 1)
+        self.assertIn("[아니오] 켜짐:", off.stdout)
+        board = subprocess.run([sys.executable, "-I", str(INBOX), "--home", str(root / "state-rolled"), "--today", TODAY],
+                               capture_output=True, text=True, encoding="utf-8").stdout
+        self.assertRegex(board, r"  1\. pay-fix · acme-web/ship · failed: .*시험이 실패해 되돌렸다")
+        self.assertIn(head, (root / "state/tasks/pay-fix/review.md").read_text("utf-8"))
+
     def test_templates_carry_the_new_lines(self):
         self.assertIn("규칙: <켠 날>(또는 원문: \"<알아서 하라는 말>\") | 행동: <merge | deploy>", self.read("assets/brief.md"))
         self.assertIn("자동(merge·deploy·push·spend) | 규칙: <켠 날>", self.read("assets/decisions.md"))
