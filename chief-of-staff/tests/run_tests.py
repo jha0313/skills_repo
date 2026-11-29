@@ -1042,6 +1042,226 @@ class Route(unittest.TestCase):
                             self.assertIn(r["effort"], ("medium", "high"))
 
 
+ANSWERS = {"risky": "no", "design": "no", "verify": "no", "unknown-cause": "no", "scoped": "yes", "rote": "no"}
+QUIET = {"cli": {"claude": True, "codex": True}, "claude": pool(40, 80), "fable": pool(30, 80), "codex": pool(40, 80), "mem_free_pct": 60}
+
+
+def answers(**change):
+    return [x for k, v in {**ANSWERS, **change}.items() for x in (f"--{k}", v)]
+
+
+class Level(unittest.TestCase):
+    """난이도는 비서실장이 고르지 않고 물음의 답으로 정한다."""
+
+    def level(self, **yes):
+        return route.level_of({q: q in yes for q in route.QUESTIONS})[0]
+
+    def test_first_matching_line_wins(self):
+        for q in ("risky", "design", "verify", "unknown_cause"):
+            self.assertEqual(self.level(**{q: 1}), "high", q)
+            self.assertEqual(self.level(**{q: 1, "rote": 1, "scoped": 1}), "high", q)
+        self.assertEqual(self.level(rote=1), "low")
+        self.assertEqual(self.level(rote=1, scoped=1), "low")
+        self.assertEqual(self.level(scoped=1), "mid")
+        self.assertEqual(self.level(), "high")   # 범위가 정해지지 않은 일은 높은 쪽으로
+
+    def test_questions_in_the_doc_match_the_code(self):
+        doc = (SKILL / "references/routing.md").read_text("utf-8").split("## 난이도")[1].split("## ")[0]
+        for q in route.QUESTIONS:
+            self.assertIn("`--" + q.replace("_", "-") + "`", doc)
+        for need in ("위에서부터 처음 맞는 줄", "답이 하나라도 빠지면 판정하지 않는다", "`직접 고름`이 남는다"):
+            self.assertIn(need, doc)
+
+
+class Lean(unittest.TestCase):
+    """한쪽 공급자로만 보내 온 것을 바로잡는 규칙."""
+
+    def go(self, recent, level="mid", **usage_):
+        return route.decide("ship", level, {**QUIET, **usage_}, recent=recent)
+
+    def test_all_claude_sends_the_next_ordinary_task_to_codex(self):
+        got = self.go(["claude"] * route.LEAN_WINDOW)
+        self.assertEqual((got["provider"], got["effort"], got["role"]), ("codex", "high", "build"))
+        self.assertIn(f"최근 {route.LEAN_WINDOW}건 가운데 Codex가 0건뿐이다", got["why"][-1])
+        self.assertEqual(self.go(["claude"] * route.LEAN_WINDOW, level="low")["provider"], "codex")
+        self.assertEqual(self.go(["codex"] + ["claude"] * (route.LEAN_WINDOW - 1))["provider"], "codex")
+
+    def test_hard_tasks_stay(self):
+        self.assertEqual(self.go(["claude"] * 30, level="high")["provider"], "claude")
+
+    def test_not_before_the_window_is_full_or_once_codex_has_its_share(self):
+        self.assertEqual(self.go(["claude"] * (route.LEAN_WINDOW - 1))["provider"], "claude")
+        self.assertEqual(self.go([])["provider"], "claude")
+        self.assertEqual(self.go(None)["provider"], "claude")
+        self.assertEqual(self.go(["claude"] * 8 + ["codex"] * route.LEAN_MIN)["provider"], "claude")
+        self.assertEqual(self.go(["codex"] * 5 + ["claude"] * route.LEAN_WINDOW)["provider"], "codex")   # 창 밖의 옛 Codex는 세지 않는다
+
+    def test_only_when_codex_can_take_it(self):
+        lean = ["claude"] * route.LEAN_WINDOW
+        self.assertEqual(self.go(lean, codex=pool(90, 80))["provider"], "claude")          # 빠듯
+        self.assertEqual(self.go(lean, codex=pool(99, 80))["provider"], "claude")          # 닿음
+        self.assertEqual(self.go(lean, cli={"claude": True, "codex": False})["provider"], "claude")
+        self.assertEqual(route.decide("ship", "mid", QUIET, without=["codex"], recent=lean)["provider"], "claude")
+        self.assertEqual(self.go(lean, codex=None)["provider"], "codex")   # 값을 모를 때가 바로 보내 봐야 할 때다
+
+    def test_numbers_in_the_doc_match_the_code(self):
+        doc = (SKILL / "references/routing.md").read_text("utf-8")
+        rules = doc.split("`route.py`는 위에서부터")[1].split("## ")[0]
+        self.assertIn(f"5. `mid`·`low`인데 Codex를 쓸 수 있고 빠듯하지 않고, 최근 {route.LEAN_WINDOW}건(리뷰가 아닌 작업, 이 작업은 빼고) 가운데 "
+                      f"Codex로 간 것이 {route.LEAN_MIN}건 미만이면 Codex", rules)
+        self.assertIn("6. 나머지는 기본 표", rules)
+        for need in ("5번의 숫자는 정한 값이다", f"{route.LEAN_WINDOW}건이 차기 전에는 돌지 않는다", "독립 리뷰(`--other-eyes`)는 세지 않는다"):
+            self.assertIn(need, rules)
+
+
+class RouteLog(Base):
+    NOW = "2026-01-18T10:00:00+09:00"
+
+    def route(self, *args, usage_=QUIET, now=None):
+        (self.home / "usage.json").write_text(json.dumps({**usage_, "at": now or self.NOW}), "utf-8")
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), "--usage",
+                               str(self.home / "usage.json"), "--now", now or self.NOW, *args],
+                              capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+    def log(self):
+        path = self.home / "routing.log"
+        return [json.loads(line) for line in path.read_text("utf-8").splitlines()] if path.exists() else []
+
+    def seed(self, *providers, role="build", at="2026-01-17T09:00:00+09:00", **more):
+        with open(self.home / "routing.log", "a", encoding="utf-8") as fh:
+            for n, provider in enumerate(providers):
+                fh.write(json.dumps({"at": at, "task": f"old-{len(self.log_ids()) + n}", "kind": "ship", "level": "mid", "level_by": "물음표",
+                                     "provider": provider, "model": "opus" if provider == "claude" else None, "effort": "high",
+                                     "role": role if provider == "codex" else None, "spawn": True,
+                                     "state": {"claude": "ok", "fable": "ok", "codex": "ok"}, **more}, ensure_ascii=False) + "\n")
+
+    def log_ids(self):
+        path = self.home / "routing.log"
+        return path.read_text("utf-8").splitlines() if path.exists() else []
+
+    def test_one_line_per_decision_with_the_fields(self):
+        proc = self.route("--kind", "ship", "--task", "pay-fix", "--workspace", str(self.home / "ws"), *answers())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("난이도: mid (물음표)", proc.stdout)
+        self.assertIn("이유: 범위가 정해진 일이다 → mid → ship·mid의 기본은 opus high", proc.stdout)
+        self.assertIn(f"기록: {self.home / 'routing.log'}", proc.stdout)
+        (line,) = self.log()
+        self.assertEqual(list(line), ["at", "task", "kind", "answers", "level", "level_by", "other_eyes", "urgent", "state", "provider",
+                                      "model", "effort", "role", "spawn", "why"])
+        self.assertEqual((line["at"], line["task"], line["kind"], line["level"], line["level_by"]),
+                         (self.NOW, "pay-fix", "ship", "mid", "물음표"))
+        self.assertEqual(line["answers"], {"risky": False, "design": False, "verify": False, "unknown_cause": False, "scoped": True, "rote": False})
+        self.assertEqual((line["provider"], line["model"], line["effort"], line["spawn"]), ("claude", "opus", "high", True))
+        self.assertEqual(set(line["state"]), {"claude", "fable", "codex"})
+        self.assertIsInstance(line["why"], list)
+
+    def test_direct_level_is_marked(self):
+        proc = self.route("--kind", "scout", "--level", "low", "--task", "scan")
+        self.assertIn("난이도: low (직접 고름)", proc.stdout)
+        self.assertIn("이유: level을 직접 골랐다(low)", proc.stdout)
+        (line,) = self.log()
+        self.assertEqual((line["level_by"], line["answers"]), ("직접 고름", None))
+
+    def test_every_question_must_be_answered(self):
+        partial = ["--risky", "no", "--design", "no", "--verify", "no", "--unknown-cause", "no", "--scoped", "yes"]
+        proc = self.route("--kind", "ship", "--task", "pay-fix", *partial)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("난이도를 정할 답이 빠졌다: --rote", proc.stderr)
+        proc = self.route("--kind", "ship", "--task", "pay-fix")
+        self.assertEqual(proc.returncode, 2)
+        proc = self.route("--kind", "ship", "--level", "mid", "--task", "pay-fix", *answers())
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("함께 주지 않는다", proc.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_answers_set_the_level(self):
+        self.assertIn("보낼 곳: claude · fable · effort high", self.route("--kind", "ship", *answers(risky="yes")).stdout)
+        self.assertIn("보낼 곳: claude · sonnet · effort medium", self.route("--kind", "scout", *answers(rote="yes")).stdout)
+        self.assertIn("범위가 정해지지 않았다 → high", self.route("--kind", "ship", *answers(scoped="no")).stdout)
+
+    def test_previews_are_not_logged(self):
+        self.assertIn("기록: 적지 않음(--task가 없다)", self.route("--kind", "ship", *answers()).stdout)
+        self.assertIn("기록: 적지 않음(--no-log)", self.route("--kind", "ship", "--task", "pay-fix", "--no-log", *answers()).stdout)
+        self.assertEqual(self.log(), [])
+
+    def test_same_input_same_output(self):
+        """같은 사용량·같은 기록·같은 답이면 같은 판정. 같은 작업을 다시 재도 달라지지 않는다."""
+        self.seed(*["claude"] * route.LEAN_WINDOW)
+        args = ("--kind", "ship", "--task", "pay-fix", "--workspace", str(self.home / "ws"), *answers())
+        first = self.route(*args, "--no-log")
+        self.assertEqual(first.stdout, self.route(*args, "--no-log").stdout)
+        logged = [self.route(*args).stdout for _ in range(3)]
+        self.assertEqual(len(set(logged)), 1)
+        self.assertEqual(logged[0].replace(f"기록: {self.home / 'routing.log'}", ""), first.stdout.replace("기록: 적지 않음(--no-log)", ""))
+        self.assertEqual({line["provider"] for line in self.log()[-3:]}, {"codex"})
+
+    def test_lean_rule_reads_the_log(self):
+        args = ("--kind", "ship", "--workspace", str(self.home / "ws"), *answers())
+        self.seed(*["claude"] * (route.LEAN_WINDOW - 1))
+        self.assertIn("보낼 곳: claude", self.route(*args, "--task", "t1").stdout)       # 9건 + t1 = 10건
+        out = self.route(*args, "--task", "t2").stdout
+        self.assertIn("보낼 곳: codex", out)
+        self.assertIn(f"최근 {route.LEAN_WINDOW}건 가운데 Codex가 0건뿐이다", out)
+        # 시험의 상태 폴더는 임시 폴더라 Codex 판정이 "띄워도 되나: 아니오"로 남는다. 띄우지 못한 판정은 세지 않으니 보낸 것을 따로 적는다
+        self.seed("codex")
+        self.assertIn("보낼 곳: codex", self.route(*args, "--task", "t3").stdout)        # Codex 1건
+        self.seed("codex")
+        self.assertIn("보낼 곳: claude", self.route(*args, "--task", "t4").stdout)       # Codex 2건이면 멈춘다
+        self.assertIn("보낼 곳: claude · fable", self.route("--kind", "ship", "--task", "t5", *answers(risky="yes")).stdout)
+
+    def test_reviews_and_unsent_tasks_do_not_count(self):
+        self.seed(*["claude"] * route.LEAN_WINDOW)
+        self.seed("codex", "codex", "codex", role="review")            # 리뷰만 Codex로 간 것은 기운 것이다
+        self.seed("codex", "codex", spawn=False)                         # 메모리가 모자라 띄우지 못한 판정
+        self.seed(None, None)                                            # 보낼 곳 없음
+        out = self.route("--kind", "ship", "--task", "t1", "--workspace", str(self.home / "ws"), *answers()).stdout
+        self.assertIn("보낼 곳: codex", out)
+
+    def test_broken_lines_are_skipped(self):
+        self.seed(*["claude"] * route.LEAN_WINDOW)
+        with open(self.home / "routing.log", "a", encoding="utf-8") as fh:
+            fh.write("{깨진 줄\n\n[1, 2]\n" + json.dumps({"at": "어제", "task": "x"}) + "\n")
+        self.assertIn("보낼 곳: codex", self.route("--kind", "ship", "--task", "t1", "--workspace", str(self.home / "ws"), *answers()).stdout)
+        self.assertIn("읽지 못한 줄 3개", self.route("--stats").stdout)
+
+    def test_stats(self):
+        self.seed("claude", "claude", "claude")
+        self.seed("codex")
+        self.seed("claude", at="2026-01-01T09:00:00+09:00")              # 7일 밖
+        self.route("--kind", "scout", "--level", "low", "--task", "old-0")   # 같은 작업을 다시 쟀다: 마지막 줄만 센다
+        out = self.route("--stats").stdout
+        self.assertIn(f"라우팅 기록: {self.home / 'routing.log'} · 최근 7일 · 작업 4개", out)
+        self.assertIn("  claude opus high: 2건 50%", out)
+        self.assertIn("  claude sonnet medium: 1건 25%", out)
+        self.assertIn("  codex 설정의 기본 모델 high: 1건 25%", out)
+        self.assertIn("공급자: claude 3건 75% · codex 1건 25% · 보낼 곳 없음 0건 0%", out)
+        self.assertIn("난이도: high 0 · mid 3 · low 1 (직접 고름 1건)", out)
+        self.assertIn("최근 5건(리뷰 제외) 가운데 Codex 1건: 기울기 규칙은 돌지 않는다", out)
+        self.assertRegex(out, r"한도\(지금\): Claude 주간 \S+\(.*\) · Fable 주간 \S+\(.*\) · Codex 주간 ")
+        self.assertIn("작업 5개", self.route("--stats", "--days", "30").stdout)
+        before = (self.home / "routing.log").read_text("utf-8")
+        self.route("--stats")
+        self.assertEqual(before, (self.home / "routing.log").read_text("utf-8"))   # 통계는 쓰지 않는다
+
+    def test_stats_without_a_log_or_usage(self):
+        proc = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), "--stats"],
+                              capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("기록이 없다", proc.stdout)
+        self.seed(*["claude"] * route.LEAN_WINDOW)
+        proc = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), "--stats", "--now", self.NOW],
+                              capture_output=True, text=True, encoding="utf-8")
+        self.assertIn("한도(마지막 판정 2026-01-17T09:00:00+09:00): Claude 주간 보통 · Fable 주간 보통 · Codex 주간 보통", proc.stdout)
+        self.assertIn(f"최근 {route.LEAN_WINDOW}건(리뷰 제외) 가운데 Codex 0건: 기울었다", proc.stdout)
+
+    def test_log_and_stats_are_in_the_doc(self):
+        doc = (SKILL / "references/routing.md").read_text("utf-8").split("## 기록과 통계")[1].split("\n## ")[0]
+        for need in ("`<상태>/routing.log`", "`level_by`(`물음표`·`직접 고름`)", "마지막 줄만 센다", "같은 판정이 나온다", "--stats --days 7"):
+            self.assertIn(need, doc)
+        for key in ("at", "task", "kind", "answers", "level", "state", "provider", "model", "effort", "spawn", "why"):
+            self.assertIn(f"`{key}`", doc)
+
+
 class RouteCli(Base):
     def run_route(self, *args, usage_=None, stdin=None):
         if usage_ is not None:
@@ -1481,6 +1701,38 @@ class Usage(Base):
         self.assertEqual((data["claude"], data["fable"], data["codex"]), (None, None, None))
         self.assertEqual(data["notes"], ["screen-unreadable", "claude-weekly-not-on-screen", "fable-weekly-not-on-screen", "codex-no-sessions"])
         self.assertNotIn(str(self.home), proc.stdout)
+
+    def test_wait_reads_again_until_the_fable_bar_is_drawn(self):
+        """/usage 화면은 Fable 막대를 몇 초 뒤에 그린다. 한 번만 읽어 fable이 늘 null이던 일(2026-11-28)."""
+        fake = self.home / "bin"
+        fake.mkdir()
+        late = SCREEN.replace("\x1b[38;2;1;2;3m", "").replace("\x1b[0m", "")
+        early = late.split("  Current week (Fable)")[0]
+        (self.home / "early.txt").write_text(early, "utf-8")
+        (self.home / "late.txt").write_text(late, "utf-8")
+        (fake / "herdr").write_text(f"#!/bin/sh\necho x >> '{self.home}/calls'\n"
+                                    f"if [ \"$(wc -l < '{self.home}/calls')\" -lt 3 ]; then cat '{self.home}/early.txt'; else cat '{self.home}/late.txt'; fi\n", "utf-8")
+        (fake / "herdr").chmod(0o755)
+
+        def read(*more):
+            (self.home / "calls").unlink(missing_ok=True)
+            proc = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/usage.py"), "--herdr-agent", "x", "--codex-home", str(self.home),
+                                   "--now", "2026-01-10T00:00:00+09:00", *more], capture_output=True, text=True, encoding="utf-8",
+                                  env={**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}, timeout=60)
+            return json.loads(proc.stdout), len((self.home / "calls").read_text().splitlines())
+
+        data, calls = read()
+        self.assertEqual((data["fable"], calls), (None, 1))
+        self.assertIn("fable-weekly-not-on-screen", data["notes"])
+        data, calls = read("--wait", "20")
+        self.assertEqual((data["claude"]["used"], data["fable"]["used"], calls), (61.0, 8.0, 3))
+        self.assertNotIn("fable-weekly-not-on-screen", data["notes"])
+        (self.home / "late.txt").write_text(early, "utf-8")
+        data, calls = read("--wait", "2")
+        self.assertIsNone(data["fable"])   # 끝까지 없으면 모름으로 둔다
+        self.assertGreaterEqual(calls, 2)
+        doc = (SKILL / "references/routing.md").read_text("utf-8")
+        self.assertIn("usage.py --herdr-agent <쉬는 세션> --wait 20 > <상태>/usage.json", doc)
 
     def test_herdr_failure_is_a_fixed_word(self):
         fake = self.home / "bin"

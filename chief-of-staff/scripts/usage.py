@@ -2,11 +2,13 @@
 """Claude·Codex 주간 사용량과 빈 메모리를 읽어 route.py가 받는 JSON으로 낸다. 표준 라이브러리만, 읽기 전용, 네트워크 없음.
 
   usage.py --herdr-agent <Claude 세션 이름>   # 그 세션의 화면을 herdr로 읽는다
+  usage.py --herdr-agent <Claude 세션 이름> --wait 20   # /usage 화면의 Fable 막대가 그려질 때까지 다시 읽는다
   usage.py --claude-screen screen.txt        # 저장해 둔 화면 글(`-`는 표준 입력)
 
 Claude: 화면 글에서 두 가지를 찾는다.
   - 상태 줄의 `| 5h -- | 7d 42% (3d5h)` 칸. 상태 줄 스크립트가 공식 `rate_limits` 값을 이 꼴로 찍을 때만 있다.
   - `/usage` 화면의 `Current week (all models)`·`Current week (Fable)` 막대. Fable 값은 여기에만 있다.
+    Fable 막대는 화면이 뜨고 몇 초 뒤에 그려진다. 한 번만 읽으면 놓친다(--wait).
 Codex: `$CODEX_HOME/sessions`(기본 ~/.codex)의 가장 새 세션 기록에 남은 주간 `rate_limits`.
 못 읽은 값은 null이고 까닭은 `notes`에 정해진 낱말로 남긴다. 짐작으로 채우지 않는다.
 계정 정보, 잔액, 오류 원문은 읽지도 내지도 않는다.
@@ -19,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 WEEK_H = 168
@@ -198,12 +201,23 @@ def mem_free_pct():
         return None
 
 
+def herdr_screen(name):
+    """→ (화면 글, 까닭 | None)."""
+    try:
+        proc = subprocess.run(["herdr", "agent", "read", name, "--source", "visible", "--lines", "200"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "", "herdr-not-runnable"
+    return (proc.stdout, None) if proc.returncode == 0 else ("", f"herdr-read-failed-exit-{proc.returncode}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Claude·Codex 주간 사용량과 빈 메모리를 JSON으로 낸다.")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--herdr-agent", help="화면을 읽을 Claude 세션 이름")
     source.add_argument("--claude-screen", help="Claude 화면 글 파일(`-`는 표준 입력)")
     parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
+    parser.add_argument("--wait", type=float, default=0, help="--herdr-agent에서 Fable 막대가 보일 때까지 1초마다 다시 읽는 최대 초")
     parser.add_argument("--now", help="시험용 현재 시각(ISO 8601)")
     args = parser.parse_args(argv)
 
@@ -211,14 +225,14 @@ def main(argv=None):
     now = now.astimezone() if now.tzinfo is None else now
     screen, notes = "", []
     if args.herdr_agent:
-        try:
-            proc = subprocess.run(["herdr", "agent", "read", args.herdr_agent, "--source", "visible", "--lines", "200"],
-                                  capture_output=True, text=True, timeout=30)
-            screen = proc.stdout if proc.returncode == 0 else ""
-            if proc.returncode != 0:
-                notes.append(f"herdr-read-failed-exit-{proc.returncode}")
-        except (OSError, subprocess.SubprocessError):
-            notes.append("herdr-not-runnable")
+        deadline = time.monotonic() + max(args.wait, 0)
+        while True:  # /usage 화면은 주간 막대를 먼저, Fable 막대를 나중에 그린다
+            screen, why = herdr_screen(args.herdr_agent)
+            if why or parse_claude(screen, now)[1] is not None or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+        if why:
+            notes.append(why)
     elif args.claude_screen:
         try:
             screen = sys.stdin.read() if args.claude_screen == "-" else Path(args.claude_screen).read_text("utf-8")

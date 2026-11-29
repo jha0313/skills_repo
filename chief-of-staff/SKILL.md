@@ -50,7 +50,7 @@ metadata:
 - 완료 기준: 작업마다 종류 하나, 프로젝트 하나, 확인할 수 있는 완료 조건이 있다.
 
 ### 3. brief를 쓰고 띄운다
-`tasks/<id>/brief.md`(id는 소문자·숫자·하이픈)를 틀대로 쓴다. 띄우기 전마다 [routing.md](references/routing.md)대로 `usage.py`와 `route.py`를 돌려 공급자(Claude·Codex)·모델·effort를 받아 brief의 `model`에 적고, `보낼 곳: 없음`이나 `띄워도 되나: 아니오`면 띄우지 않는다. 모델을 감으로 고르지 않는다. 그다음 [dispatch.md](references/dispatch.md)대로 띄운다. 첫 줄은 항상 거기 적힌 문장이다. 여러 개면 `focus.md` 순서로, 서로 기다리지 않는 것은 함께 돌리되 하나씩 띄우고 그때마다 다시 잰다. **brief의 완료 조건이 비어 있으면 띄우지 않는다.** **리셋권은 사용자만 쓴다.** `route.py`가 물으라고 할 때 묻기만 한다. 완료 기준: brief의 `started`, `model`, `worker`, `workspace`가 채워졌다.
+`tasks/<id>/brief.md`(id는 소문자·숫자·하이픈)를 틀대로 쓴다. 띄우기 전마다 [routing.md](references/routing.md)대로 `usage.py`와 `route.py`를 돌려 공급자(Claude·Codex)·모델·effort를 받아 brief의 `model`에 적고(난이도도 `route.py`의 물음 여섯 개에 예·아니오로 답해 받는다), `보낼 곳: 없음`이나 `띄워도 되나: 아니오`면 띄우지 않는다. 모델을 감으로 고르지 않는다. 그다음 [dispatch.md](references/dispatch.md)대로 띄운다. 첫 줄은 항상 거기 적힌 문장이다. 여러 개면 `focus.md` 순서로, 서로 기다리지 않는 것은 함께 돌리되 하나씩 띄우고 그때마다 다시 잰다. **brief의 완료 조건이 비어 있으면 띄우지 않는다.** **리셋권은 사용자만 쓴다.** `route.py`가 물으라고 할 때 묻기만 한다. 완료 기준: brief의 `started`, `model`, `worker`, `workspace`가 채워졌다.
 
 ### 4. 결과를 받는다
 `RESULT`만 본다. 켜진 화면이나 "끝났다"는 말은 결과가 아니다. `done`이면 5단계, 나머지는 [값마다 할 일](references/dispatch.md#결과를-받으면)대로 한다. `RESULT`가 없거나 깨졌으면 완료로 치지 않는다. 완료 기준: 결과마다 다음 행동이 하나 정해졌다.

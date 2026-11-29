@@ -71,10 +71,12 @@ gh pr view <URL> --json state,isDraft,url,headRefOid,baseRefOid,mergeable,status
 
 ```bash
 python3 -I chief-of-staff/scripts/usage.py --herdr-agent <Claude 세션> \
-  | python3 -I chief-of-staff/scripts/route.py --kind ship --level mid --usage -    # 둘 다 읽기만 한다
+  | python3 -I chief-of-staff/scripts/route.py --kind ship --risky no --design no --verify no --unknown-cause no \
+      --scoped yes --rote no --usage -            # --task를 주면 판정 한 줄이 routing.log에 남는다
+python3 -I chief-of-staff/scripts/route.py --stats   # 어디로 얼마나 보냈나
 ```
 
-`usage.py`가 Claude 주간·Fable 주간·Codex 주간 사용량과 빈 메모리를 읽고, `route.py`가 작업 종류와 난이도(`high`·`mid`·`low`)에 맞춰 공급자·모델·effort와 그 까닭을 낸다. 어려운 일은 fable, 보통 구현은 opus, 조사와 반복은 sonnet이 기본이다. 한쪽 한도가 초기화 전에 닿을 속도면 보통 일을 다른 쪽으로 보내고, 한쪽이 남으면 그쪽을 먼저 쓴다. 다른 눈이 필요한 리뷰는 Codex로 간다. 빈 메모리가 30% 아래면 새 작업자를 띄우지 않는다. 리셋권은 묻기만 하고 쓰는 것은 사용자다. 기준과 Codex 작업자, 도는 작업자를 옮기는 조건은 [routing.md](references/routing.md)에 있다.
+`usage.py`가 Claude 주간·Fable 주간·Codex 주간 사용량과 빈 메모리를 읽고, `route.py`가 작업 종류와 난이도(`high`·`mid`·`low`)에 맞춰 공급자·모델·effort와 그 까닭을 낸다. 난이도도 감으로 고르지 않는다. 물음 여섯 개(머지·돈·보안이 걸렸나, 설계인가, 검증인가, 원인을 모르는 버그인가, 범위가 정해졌나, 반복·조사인가)의 예·아니오로 스크립트가 정한다. 어려운 일은 fable, 보통 구현은 opus, 조사와 반복은 sonnet이 기본이다. 한쪽 한도가 초기화 전에 닿을 속도면 보통 일을 다른 쪽으로 보내고, 한쪽이 남으면 그쪽을 먼저 쓴다. 다른 눈이 필요한 리뷰는 Codex로 간다. 최근 10건 가운데 Codex로 간 일이 2건 미만이면 보통·쉬운 일을 Codex로 보내 한쪽으로 기울지 않게 한다. 판정은 `routing.log`에 쌓이고 `--stats`가 공급자·모델별 비율을 낸다. 빈 메모리가 30% 아래면 새 작업자를 띄우지 않는다. 리셋권은 묻기만 하고 쓰는 것은 사용자다. 기준과 Codex 작업자, 도는 작업자를 옮기는 조건은 [routing.md](references/routing.md)에 있다.
 
 ## 못 하는 것
 
