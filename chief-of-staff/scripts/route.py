@@ -376,9 +376,10 @@ def latest(rows, skip=None):
 
 
 def recent_providers(rows, task):
-    """기울기 규칙이 보는 것: 이 작업을 뺀 최근 작업 가운데 띄울 수 있었고 리뷰가 아닌 것의 공급자."""
+    """기울기 규칙이 보는 것: 이 작업을 뺀 최근 작업 가운데 띄워도 된다고 나왔고 리뷰가 아닌 것의 공급자.
+    띄우지 못했거나 띄울지 정하지 못한 판정, 독립 리뷰(다른 모델로 대신 본 것 포함)는 세지 않는다."""
     return [r.get("provider") for r in latest(rows, skip=task)
-            if r.get("provider") in ("claude", "codex") and r.get("role") != "review" and r.get("spawn") is not False]
+            if r.get("provider") in ("claude", "codex") and r.get("role") != "review" and not r.get("other_eyes") and r.get("spawn") is True]
 
 
 def stats(rows, bad, days, now, limits, path):
@@ -399,8 +400,8 @@ def stats(rows, bad, days, now, limits, path):
     def where(r):  # 띄우지 못한 판정은 보낸 것으로 세지 않는다. 기울기 규칙이 세는 것과 같다
         if not r.get("provider"):
             return None, "보낼 곳 없음"
-        if r.get("spawn") is False:
-            return None, "띄우지 못함"
+        if r.get("spawn") is not True:  # False는 띄우지 못함, None은 빈 메모리를 읽지 못해 정하지 못함
+            return None, "띄우지 못함" if r.get("spawn") is False else "띄울지 미정"
         return r["provider"], f"{r['provider']} {r.get('model') or '설정의 기본 모델'} {r.get('effort')}"
 
     sent = {}
@@ -410,7 +411,7 @@ def stats(rows, bad, days, now, limits, path):
     out += [f"  {name}: {share(count)}" for name, count in sorted(sent.items(), key=lambda x: (-x[1], x[0]))]
     by = {p: sum(where(r)[0] == p for r in tasks) for p in ("claude", "codex")}
     out.append("공급자: " + " · ".join(f"{p} {share(n)}" for p, n in by.items())
-               + f" · 띄우지 못함 {share(sent.get('띄우지 못함', 0))} · 보낼 곳 없음 {share(sent.get('보낼 곳 없음', 0))}")
+               + "".join(f" · {name} {share(sent.get(name, 0))}" for name in ("띄우지 못함", "띄울지 미정", "보낼 곳 없음")))
     levels = " · ".join(f"{lv} {sum(r.get('level') == lv for r in tasks)}" for lv in LEVELS)
     out.append(f"난이도: {levels} (직접 고름 {sum(r.get('level_by') == '직접 고름' for r in tasks)}건)")
     last = recent_providers(rows, None)[-LEAN_WINDOW:]

@@ -19,6 +19,7 @@ GATE = SKILL / "scripts" / "gate.py"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SKILL / "scripts"))
 import gate  # noqa: E402
+import inbox  # noqa: E402
 import route  # noqa: E402
 import usage  # noqa: E402
 TODAY = "2026-01-18"
@@ -445,13 +446,15 @@ class Package(Base):
 
 
 HEAD, OTHER = "a" * 40, "b" * 40
-RULE = "- 2026-01-10 09:00 acme-web 규칙(merge·deploy) | 원문: \"머지랑 배포는 안전하면 묻지 말고 해\"\n"
-ROW = "| acme-web | 2026-01-10 | merge, deploy | npm run smoke | npm run deploy -- --to previous | |\n"
+RULE = "- 2026-01-10 09:00 acme-web 규칙 켬(merge·deploy) | 원문: \"머지랑 배포는 안전하면 묻지 말고 해\"\n"
+REPO = "https://github.com/example/acme-web"
+ROW = f"| acme-web | 2026-01-10 | merge, deploy | {REPO} | npm run deploy -- --ref <커밋> | npm run smoke | |\n"
 PROJECT = "| acme-web | ~/work/acme-web | main | npm ci | npm test | git push, gh pr merge --squash, npm run deploy, npm run mail:release |\n"
-PR = "https://github.com/example/acme-web/pull/12"
+PR = REPO + "/pull/12"
 SHIPPED = DONE + f"PR: {PR}\n"
 REVERT = (f"gh pr revert {PR} 로 되돌리는 PR을 만든다. 그 PR의 head 커밋을 읽어 "
           "gh pr merge <되돌리는 PR URL> --match-head-commit <그 head> <프로젝트의 머지 방식 옵션> 으로 한 번 머지한다")
+PUSH = {"reviewed": None, "review": None, "blocking": None, "irreversible": None}
 
 
 class Auto(Base):
@@ -469,6 +472,13 @@ class Auto(Base):
         (self.home / "projects.md").write_text(top.rstrip("\n") + "\n" + project + "\n## 묻지 않고 하는 것" + auto + row, "utf-8")
         (self.home / "decisions.md").write_text("# 사용자 결정\n\n" + rule, "utf-8")
 
+    def result(self, text):
+        """작업자의 결과를 바꾸고 비서실장이 확인한 것으로 둔다."""
+        folder = self.home / "tasks/pay-fix"
+        (folder / "result.md").write_text(text, "utf-8")
+        brief = (folder / "brief.md").read_text("utf-8")
+        (folder / "brief.md").write_text(re.sub(r"checked: \w+", "checked: " + hashlib.sha256(text.encode()).hexdigest()[:8], brief), "utf-8")
+
     def pr(self, **change):
         data = {"state": "OPEN", "isDraft": False, "url": PR, "headRefOid": HEAD, "baseRefName": "main",
                 "baseRefOid": OTHER, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "changedFiles": 1, "files": [{"path": "src/pay.ts"}],
@@ -477,29 +487,42 @@ class Auto(Base):
                 "mergeCommit": None}
         return {**data, **change}
 
+    def merged(self, **change):
+        return self.pr(state="MERGED", mergeCommit={"oid": HEAD}, **change)
+
     def gate(self, pr=None, action="merge", **opts):
-        base = {"reviewed": HEAD, "review": str(self.review), "blocking": "0", "irreversible": "no"} if action == "merge" else {
-            "commit": HEAD, "irreversible": "no"}
-        args = [x for k, v in {**base, **opts}.items() if v is not None for x in (f"--{k}", str(v))]
+        base = {"merge": {"reviewed": HEAD, "review": str(self.review), "blocking": "0", "irreversible": "no"},
+                "deploy": {"commit": HEAD, "previous": OTHER, "irreversible": "no"}}.get(action, {})
+        flags = ["--" + k.replace("_", "-") for k, v in opts.items() if v is True]
+        args = [x for k, v in {**base, **opts}.items() if v is not None and v is not True for x in (f"--{k}", str(v))]
         return subprocess.run([sys.executable, "-I", str(GATE), "--task", "pay-fix", "--action", action, "--pr", "-",
-                               "--home", str(self.home), "--now", "2026-01-18T10:00:00", *args],
+                               "--home", str(self.home), "--now", "2026-01-18T10:00:00", *args, *flags],
                               input=json.dumps(self.pr() if pr is None else pr), capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def again(self, action, basis="rule", *more):
+        """gate.py가 줄에 적어 주는, 작업자가 실행 직전에 돌릴 명령."""
+        return (f"python3 -I {GATE.resolve()} --home {self.home.resolve()} --task pay-fix --action {action} --basis {basis} "
+                + " ".join([*more, "--still-on"]))
 
     def no(self, name, proc):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("묻지 않고 진행: 아니오", proc.stdout)
+        self.assertRegex(proc.stdout, r"^(묻지 않고 진행|아직 켜져 있나\(실행 직전 확인\)): 아니오")
         self.assertRegex(proc.stdout, rf"\[아니오\] {name}:")
-        self.assertNotIn("승인받은 행동에 적을 줄", proc.stdout)
+        self.assertNotIn("적을 줄", proc.stdout)
 
-    def test_all_conditions_yes_gives_the_two_lines(self):
-        proc = self.gate()
+    def yes(self, proc):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("[아니오]", proc.stdout)
-        self.assertIn(f"- 2026-01-18 10:00 규칙: 2026-01-10 | 행동: merge | 대상: {PR} head {HEAD} | "
+        return proc.stdout
+
+    def test_all_conditions_yes_gives_the_lines(self):
+        out = self.yes(self.gate())
+        self.assertIn(f"- 2026-01-18 10:00 규칙: 2026-01-10 | 행동: merge | 대상: {PR} head {HEAD} 기준 브랜치 main | "
                       f"명령: gh pr merge {PR} --match-head-commit {HEAD} <프로젝트의 머지 방식 옵션> | 결과: 아직\n"
-                      f"  시험: npm run smoke\n  되돌리기: {REVERT}\n", proc.stdout)   # 머지를 되돌리는 길은 그 PR에 묶이고 되돌리는 PR의 head도 고정한다
-        self.assertIn("- 2026-01-18 10:00 acme-web/pay-fix 자동(merge) | 규칙: 2026-01-10 |", proc.stdout)
-        self.assertRegex(proc.stdout, r"조건: gate.py 모두 예\(.*\) \| 사용: 아직")
+                      f"  시험: npm run smoke\n  되돌리기: {REVERT}\n"   # 머지를 되돌리는 길은 그 PR에 묶이고 되돌리는 PR의 head도 고정한다
+                      f"  직전 확인: {self.again('merge')}\n", out)
+        self.assertIn("- 2026-01-18 10:00 acme-web/pay-fix 자동(merge) | 규칙: 2026-01-10 |", out)
+        self.assertRegex(out, r"조건: gate.py 모두 예\(.*\) \| 사용: 아직")
 
     def test_off_unless_the_user_turned_it_on(self):
         """다른 사람이 설치한 그대로(빈 표)면 늘 묻는다."""
@@ -512,31 +535,64 @@ class Auto(Base):
     def test_only_the_listed_action_and_project(self):
         self.state(row=ROW.replace("merge, deploy", "deploy"))
         self.no("켜짐", self.gate())
-        self.state(row=ROW.replace("acme-web", "demo-api"))
+        self.state(row=ROW.replace("acme-web |", "demo-api |"))
         self.no("켜짐", self.gate())
 
     def test_rule_must_be_in_decisions(self):
         self.state(rule="- 2026-01-10 09:00 acme-web 결정 | 원문: \"좋아\"\n")
         self.no("켜짐", self.gate())
-        self.assertIn("decisions.md에 그 날의 merge·deploy 규칙이 없어 그것은 꺼진 것으로 본다", self.board())
+        self.assertIn("decisions.md에 그 날의 merge·deploy 규칙이 없거나 그 뒤에 꺼서 그것은 꺼진 것으로 본다", self.board())
         self.state(rule=RULE.replace("acme-web", "demo-api"))   # 다른 프로젝트를 켠 말로는 켜지지 않는다
         self.no("켜짐", self.gate())
         self.state(rule=RULE.replace("acme-web", "old-acme-web"))   # 이름이 일부만 같은 프로젝트도 다른 프로젝트다
         self.no("켜짐", self.gate())
-        self.state(rule="- 2026-01-10 09:00 acme-web 결정 | 원문: \"규칙(merge)은 아직 켜지 마\"\n")   # 원문 속의 글자는 규칙이 아니다
+        self.state(rule="- 2026-01-10 09:00 acme-web 결정 | 원문: \"규칙 켬(merge)은 아직 하지 마\"\n")   # 원문 속의 글자는 규칙이 아니다
         self.no("켜짐", self.gate())
         self.state(rule=RULE.replace("merge·deploy", "deploy"))   # 배포만 켜라고 했으면 머지는 묻는다
         self.no("켜짐", self.gate())
-        self.assertIn("decisions.md에 그 날의 merge 규칙이 없어 그것은 꺼진 것으로 본다", self.board())
+        self.assertIn("decisions.md에 그 날의 merge 규칙이 없거나 그 뒤에 꺼서 그것은 꺼진 것으로 본다", self.board())
+
+    def test_a_turn_off_line_is_not_a_turn_on_line(self):
+        """끄라는 말을 적은 줄이 켜는 근거가 되면 안 된다. 켠 뒤에 끈 줄이 있으면 꺼진 것이다."""
+        self.state(rule="- 2026-01-10 09:00 acme-web 규칙(merge) | 원문: \"머지 자동 실행을 꺼 줘\"\n")   # 켬인지 끔인지 없는 줄
+        self.no("켜짐", self.gate())
+        self.state(rule="- 2026-01-10 09:00 acme-web 규칙 끔(merge) | 원문: \"머지 자동 실행을 꺼 줘\"\n")
+        self.no("켜짐", self.gate())
+        self.state(rule=RULE + "- 2026-01-12 09:00 acme-web 규칙 끔(merge) | 원문: \"머지는 다시 물어봐\"\n")
+        self.no("켜짐", self.gate())
+        self.yes(self.gate(self.merged(), action="deploy"))   # 끄지 않은 것은 그대로다
+        self.state(rule=RULE + "- 2026-01-12 09:00 acme-web 규칙 끔() | 원문: \"다 꺼\"\n")
+        self.no("켜짐", self.gate(self.merged(), action="deploy"))
+        self.state(rule=RULE + "- 2026-01-12 09:00 demo-api 규칙 끔() | 원문: \"다 꺼\"\n")   # 다른 프로젝트를 끈 말
+        self.yes(self.gate())
 
     def test_unreadable_rows_are_off(self):
+        cut = "| acme-web | 2026-01-10 | merge, deploy |\n"   # 중간에 끊긴 줄
         for row in (ROW.replace("merge, deploy", "merge, delete"), ROW.replace("2026-01-10", "지난주"), ROW + ROW,
-                    ROW.replace("merge, deploy", ""), "| acme-web | 2026-01-10 | merge, deploy |\n"):   # 마지막은 중간에 끊긴 줄
-            self.state(row=row)
-            self.no("켜짐", self.gate())
-            out = self.board()
-            self.assertNotIn("묻지 않고:", out)
-            self.assertRegex(out, "projects.md: 묻지 않고 하는 것.*꺼진 것으로 본다")
+                    ROW.replace("merge, deploy", ""), cut, ROW + cut, cut + ROW, ROW.replace("npm run smoke", "check '<!--sample-->'")):
+            with self.subTest(row=row):
+                self.state(row=row)
+                self.no("켜짐", self.gate())
+                out = self.board()
+                self.assertNotIn("묻지 않고:", out)
+                self.assertRegex(out, "projects.md: 묻지 않고 하는 것.*꺼진 것으로 본다")
+
+    def test_only_the_real_table_turns_it_on(self):
+        """머리가 틀과 다른 표, 코드 블록 안의 표는 켜는 표가 아니다."""
+        asset = (SKILL / "assets/projects.md").read_text("utf-8")
+        top, auto = asset.split("\n## 묻지 않고 하는 것")
+        head = "| 이름 | 켠 날 | 하는 것 | 저장소 | 배포 명령 | 배포 뒤 시험 | 써도 되는 것 |\n|---|---|---|---|---|---|---|\n"
+        self.assertTrue(auto.endswith(head))
+        push = "- 2026-01-10 09:00 acme-web 규칙 켬(push) | 원문: \"push는 그냥 해\"\n"
+        (self.home / "decisions.md").write_text("# 사용자 결정\n\n" + RULE + push, "utf-8")
+        for table in ("\n## 묻지 않고 하는 것\n\n| 이름 | 켠 날 | 하는 것 |\n|---|---|---|\n| acme-web | 2026-01-10 | merge, deploy, push |\n",   # 칸을 줄인 표
+                      "\n## 저장한 예시\n\n```markdown\n## 묻지 않고 하는 것\n\n" + head + ROW.replace("merge, deploy", "merge, deploy, push") + "```\n",
+                      "\n## 묻지 않고 하는 것\n\n    " + head.replace("\n|", "\n    |") + "    " + ROW):   # 들여 쓴 코드 블록
+            with self.subTest(table=table[:30]):
+                (self.home / "projects.md").write_text(top.rstrip("\n") + "\n" + PROJECT + table, "utf-8")
+                self.no("켜짐", self.gate())
+                self.no("켜짐", self.gate(action="push", **PUSH))
+                self.assertNotIn("묻지 않고:", self.board())
 
     def test_board_shows_what_is_on(self):
         self.assertIn("묻지 않고: acme-web merge·deploy (2026-01-10 켬)", self.board())
@@ -564,14 +620,39 @@ class Auto(Base):
                 ("되돌릴 수 없는 변경", self.pr(files=[{"path": "db/migrations/0007_add.sql"}]), {}),
                 ("되돌릴 수 없는 변경", self.pr(files=[{"path": ".env.production"}]), {}),
                 ("되돌릴 수 없는 변경", self.pr(files=[{"path": "src/billing/plan.ts"}]), {}),
+                ("되돌릴 수 없는 변경", self.pr(files=[{"path": "db/schema.rb"}]), {}),
                 ("되돌릴 수 없는 변경", self.pr(changedFiles=140), {}), ("되돌릴 수 없는 변경", self.pr(files=None), {}),
                 ("되돌릴 수 없는 변경", self.pr(changedFiles=2, files=[{}, None]), {})):   # 읽을 경로가 하나도 없다
             with self.subTest(name=name, opts=opts):
                 self.no(name, self.gate(pr, **opts))
-        self.assertEqual(self.gate(self.pr(files=[{"path": "assets/pinstripe.svg"}])).returncode, 0)   # 결제와 무관한 이름은 걸리지 않는다
-        self.state(project="")   # 프로젝트 표에 없으면 기준 브랜치와 밖으로 나가는 명령을 알 수 없다
-        self.no("기준 브랜치", self.gate())
-        self.no("배포 뒤 시험", self.gate())
+        self.yes(self.gate(self.pr(files=[{"path": "assets/pinstripe.svg"}])))   # 결제와 무관한 이름은 걸리지 않는다
+
+    def test_the_project_must_be_listed(self):
+        """프로젝트 표를 읽지 못하면 어느 프로젝트의 일인지 알 수 없다. push도 같다."""
+        push = {"row": ROW.replace("merge, deploy", "merge, push"), "rule": RULE.replace("merge·deploy", "merge·push")}
+        self.state(**push)
+        self.yes(self.gate(action="push", **PUSH))
+        for project in ("", PROJECT + PROJECT, "| acme-web | ~/work/acme-web | main |\n"):
+            with self.subTest(project=project):
+                self.state(project=project, **push)
+                self.no("프로젝트", self.gate())
+                self.no("프로젝트", self.gate(action="push", **PUSH))
+        top = "# 프로젝트\n\n| 이름 | 경로 | 기준 브랜치 |\n|---|---|---|\n| acme-web | ~/work/acme-web | main |\n"   # 밖으로 나가는 명령 칸이 없는 표
+        text = (self.home / "projects.md").read_text("utf-8")
+        (self.home / "projects.md").write_text(top + "\n## 묻지 않고 하는 것" + text.split("\n## 묻지 않고 하는 것")[1], "utf-8")
+        self.no("프로젝트", self.gate())
+
+    def test_the_pr_must_be_in_the_listed_repository(self):
+        """작업자가 결과에 다른 저장소의 PR을 적었어도 그 PR을 머지하는 줄을 내지 않는다."""
+        other = "https://github.com/example/demo-api/pull/9"
+        self.result(DONE + f"PR: {other}\n")
+        self.no("저장소", self.gate(self.pr(url=other)))
+        self.no("저장소", self.gate(self.merged(url=other), action="deploy"))
+        self.result(SHIPPED)
+        self.state(row=ROW.replace(REPO, ""))
+        self.no("저장소", self.gate())
+        self.state(row=ROW.replace(REPO, "https://github.com/example/acme"))   # 이름이 앞부분만 같은 저장소
+        self.no("저장소", self.gate())
 
     def test_unchecked_result_asks(self):
         """5단계(checked)를 건너뛴 결과로는 머지하지 않는다."""
@@ -581,98 +662,108 @@ class Auto(Base):
         (self.home / "tasks/pay-fix/result.md").write_text("RESULT: needs-decision\nDECISION: 머지할까\n", "utf-8")
         self.no("확인됨", self.gate())
 
-    def test_no_test_or_no_rollback_asks(self):
+    def test_no_test_asks(self):
         self.state(row=ROW.replace("npm run smoke", ""))
         self.no("배포 뒤 시험", self.gate())
-        merged = self.pr(state="MERGED", mergeCommit={"oid": HEAD})
-        self.state(row=ROW.replace("npm run deploy -- --to previous", ""))   # 표의 되돌리기는 배포를 되돌리는 명령이다
-        self.no("되돌리기", self.gate(merged, action="deploy"))
-        self.assertEqual(self.gate().returncode, 0)   # 머지를 되돌리는 길은 gate.py가 낸다
         self.state(row=ROW.replace("npm run smoke", "npm run smoke && npm run mail:release"))   # 밖으로 나가는 명령은 시험이 아니다
         self.no("배포 뒤 시험", self.gate())
 
+    def test_worker_after_is_used_when_the_column_is_empty(self):
+        self.state(row=ROW.replace("npm run smoke", ""))
+        self.result(SHIPPED + "AFTER: curl -fsS https://acme.example/health 가 200\n")
+        self.assertIn("  시험: curl -fsS https://acme.example/health 가 200\n  되돌리기:", self.yes(self.gate()))
+        self.result(SHIPPED + "AFTER: npm run mail:release\n")   # 작업자가 적은 발송 명령이 시험으로 실행되면 안 된다
+        self.no("배포 뒤 시험", self.gate())
+        self.result(SHIPPED + "AFTER: npm  run   deploy\n")
+        self.no("배포 뒤 시험", self.gate())
+
     def test_commands_are_copied_as_written(self):
-        """표에 적은 시험과 되돌리기는 글자를 바꾸지 않고 옮긴다."""
+        """표에 적은 시험은 글자를 바꾸지 않고 옮긴다."""
         self.state(row=ROW.replace("npm run smoke", "check \\| validate  'a  b'"))
-        out = self.gate(self.pr(state="MERGED", mergeCommit={"oid": HEAD}), action="deploy").stdout
-        self.assertIn("  시험: check | validate  'a  b'\n  되돌리기: npm run deploy -- --to previous\n", out)
+        self.assertIn(f"  시험: check | validate  'a  b'\n  되돌리기: npm run deploy -- --ref {OTHER}\n", self.yes(self.gate(self.merged(), action="deploy")))
 
     def test_a_failed_rollback_stops_the_project(self):
         """롤백 실패로 사람을 기다리는 작업이 있으면 그 프로젝트의 다른 작업도 묻지 않고 하지 않는다."""
-        stuck = self.task("cart-fix", "RESULT: needs-human\nHUMAN: 롤백 실패. PR #11이 main에 머지된 채다\n", kind="ship")
+        human = "RESULT: needs-human\nHUMAN: 롤백 실패. PR #11이 main에 머지된 채다\n"
+        stuck = self.task("cart-fix", human, kind="ship")
         self.no("멈춤 없음", self.gate())
-        self.no("멈춤 없음", self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None))
+        self.no("멈춤 없음", self.gate(still_on=True, **PUSH))
         self.assertIn("cart-fix의 롤백 실패가 풀릴 때까지 멈춤", self.board())
         brief = stuck / "brief.md"
         brief.write_text(brief.read_text("utf-8").replace("kind: ship", "kind: ship\nclosed: 2026-01-18 사용자가 직접 되돌림"), "utf-8")
-        self.assertEqual(self.gate().returncode, 0)
-        self.task("api-down", "RESULT: needs-human\nHUMAN: 롤백 실패\n", project="demo-api")   # 다른 프로젝트의 일로는 멈추지 않는다
-        self.assertEqual(self.gate().returncode, 0)
-
-    def test_worker_after_is_used_when_the_column_is_empty(self):
-        self.state(row=ROW.replace("npm run smoke", ""))
-        folder = self.home / "tasks/pay-fix"
-
-        def after(text):
-            done = SHIPPED + f"AFTER: {text}\n"
-            (folder / "result.md").write_text(done, "utf-8")
-            brief = (folder / "brief.md").read_text("utf-8")
-            (folder / "brief.md").write_text(re.sub(r"checked: \w+", "checked: " + hashlib.sha256(done.encode()).hexdigest()[:8], brief), "utf-8")
-            return self.gate()
-
-        proc = after("curl -fsS https://acme.example/health 가 200")
-        self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn("  시험: curl -fsS https://acme.example/health 가 200\n  되돌리기:", proc.stdout)
-        self.no("배포 뒤 시험", after("npm run mail:release"))   # 작업자가 적은 발송 명령이 시험으로 실행되면 안 된다
-        self.no("배포 뒤 시험", after("npm  run   deploy"))
+        self.yes(self.gate())
+        self.task("api-down", human, project="demo-api")   # 다른 프로젝트의 일로는 멈추지 않는다
+        self.yes(self.gate())
+        waiting = self.task("search-fix", kind="ship")   # Codex 작업자의 결과는 옮기기 전까지 out/에 있다
+        (waiting / "out").mkdir()
+        (waiting / "out/result.md").write_text(human, "utf-8")
+        self.no("멈춤 없음", self.gate())
 
     def git(self, repo, *args):
         env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    def commit(self, repo, name, text, message):
+        (repo / name).write_text(text, "utf-8")
+        self.git(repo, "add", "."), self.git(repo, "commit", "-qm", message)
+        return self.git(repo, "rev-parse", "HEAD")
 
     def test_head_moved_only_by_merging_the_base(self):
         """리뷰 뒤에 기준 브랜치만 합쳤으면 다시 묻지 않는다. 다른 커밋이 붙었으면 묻는다."""
         repo = self.home / "repo"
         repo.mkdir()
         self.git(repo, "init", "-q", "-b", "main")
-        (repo / "a.txt").write_text("a\n", "utf-8")
-        self.git(repo, "add", "."), self.git(repo, "commit", "-qm", "base")
+        self.commit(repo, "a.txt", "a\n", "base")
         self.git(repo, "checkout", "-qb", "fix")
-        (repo / "pay.txt").write_text("fix\n", "utf-8")
-        self.git(repo, "add", "."), self.git(repo, "commit", "-qm", "fix")
-        reviewed = self.git(repo, "rev-parse", "HEAD")
+        reviewed = self.commit(repo, "pay.txt", "fix\n", "fix")
         self.git(repo, "checkout", "-q", "main")
-        (repo / "b.txt").write_text("b\n", "utf-8")
-        self.git(repo, "add", "."), self.git(repo, "commit", "-qm", "other work")
-        base = self.git(repo, "rev-parse", "HEAD")
+        base = self.commit(repo, "b.txt", "b\n", "other work")
         self.git(repo, "checkout", "-q", "fix"), self.git(repo, "merge", "-q", "--no-edit", "main")
         head = self.git(repo, "rev-parse", "HEAD")
-        proc = self.gate(self.pr(headRefOid=head, baseRefOid=base), reviewed=reviewed, repo=repo)
-        self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn("변경이 공백까지 같다", proc.stdout)
-        self.assertIn(f"--match-head-commit {head} ", proc.stdout)
-        (repo / "pay.txt").write_text("f ix\n", "utf-8")   # 공백만 다른 변경도 다른 변경이다
-        self.git(repo, "commit", "-qam", "space")
-        spaced = self.git(repo, "rev-parse", "HEAD")
+        out = self.yes(self.gate(self.pr(headRefOid=head, baseRefOid=base), reviewed=reviewed, repo=repo))
+        self.assertIn("바뀐 파일과 그 내용이 모두 같다", out)
+        self.assertIn(f"--match-head-commit {head} ", out)
+        spaced = self.commit(repo, "pay.txt", "f ix\n", "space")   # 공백만 다른 변경도 다른 변경이다
         self.no("리뷰한 head", self.gate(self.pr(headRefOid=spaced, baseRefOid=base), reviewed=reviewed, repo=repo))
-        (repo / "pay.txt").write_text("fix\nmore\n", "utf-8")
-        self.git(repo, "commit", "-qam", "after review")
-        head = self.git(repo, "rev-parse", "HEAD")
+        head = self.commit(repo, "pay.txt", "fix\nmore\n", "after review")
         self.no("리뷰한 head", self.gate(self.pr(headRefOid=head, baseRefOid=base), reviewed=reviewed, repo=repo))
         self.no("리뷰한 head", self.gate(self.pr(headRefOid=head, baseRefOid=base), reviewed="HEAD", repo=repo))   # 커밋 해시가 아닌 값은 git에 넘기지 않는다
 
-    def test_deploy_needs_the_merged_commit(self):
-        merged = self.pr(state="MERGED", mergeCommit={"oid": HEAD})
-        proc = self.gate(merged, action="deploy")
-        self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn(f"행동: deploy | 대상: 커밋 {HEAD}", proc.stdout)
-        self.assertIn("명령: <projects.md에 적힌 그 프로젝트의 배포 명령> | 결과: 아직\n  시험: npm run smoke\n  되돌리기: npm run deploy -- --to previous\n", proc.stdout)
-        self.no("이 작업의 PR", self.gate({**merged, "url": "https://github.com/example/demo-api/pull/9"}, action="deploy"))
-        self.no("머지된 커밋", self.gate(merged, action="deploy", commit=OTHER))
+    def test_the_same_edit_in_another_place_is_another_change(self):
+        """같은 줄을 같은 글자로 바꿔도 자리가 다르면 다른 변경이다(patch-id는 같게 나온다)."""
+        repo = self.home / "repo"
+        repo.mkdir()
+        self.git(repo, "init", "-q", "-b", "main")
+        block = ["def f():", "    return 'x'", ""] + [f"# {n}" for n in range(17)]
+        base = self.commit(repo, "m.py", "\n".join(block * 2) + "\n", "base")
+        first, second = block * 2, block * 2
+        first[1], second[len(block) + 1] = "    return 'ab'", "    return 'ab'"
+        self.git(repo, "checkout", "-qb", "one")
+        one = self.commit(repo, "m.py", "\n".join(first) + "\n", "first block")
+        self.git(repo, "checkout", "-qb", "two", "main")
+        two = self.commit(repo, "m.py", "\n".join(second) + "\n", "second block")
+        self.assertNotEqual(gate.change_id(str(repo), base, one), gate.change_id(str(repo), base, two))
+        self.assertEqual(gate.change_id(str(repo), base, one), gate.change_id(str(repo), base, one))
+        self.no("리뷰한 head", self.gate(self.pr(headRefOid=two, baseRefOid=base), reviewed=one, repo=repo))
+
+    def test_deploy_is_pinned_to_the_merged_commit(self):
+        """배포는 머지된 그 커밋을 명령에 넣어 내보내고, 되돌릴 커밋도 미리 정한다."""
+        out = self.yes(self.gate(self.merged(), action="deploy", commit=HEAD[:12]))
+        self.assertIn(f"행동: deploy | 대상: 커밋 {HEAD}({PR}), 지금 나가 있는 커밋 {OTHER} | 명령: npm run deploy -- --ref {HEAD} | 결과: 아직\n"
+                      f"  시험: npm run smoke\n  되돌리기: npm run deploy -- --ref {OTHER}\n  직전 확인: {self.again('deploy')}\n", out)
+        self.no("머지된 커밋", self.gate(self.merged(), action="deploy", commit=OTHER))
         self.no("머지된 커밋", self.gate(self.pr(), action="deploy"))
-        self.no("되돌릴 수 없는 변경", self.gate(merged, action="deploy", irreversible="yes"))
+        self.no("되돌릴 수 없는 변경", self.gate(self.merged(), action="deploy", irreversible="yes"))
+        self.no("이 작업의 PR", self.gate(self.merged(url="https://github.com/example/demo-api/pull/9"), action="deploy"))
+        self.no("이전 판", self.gate(self.merged(), action="deploy", previous=None))   # 돌아갈 곳을 모르면 묻는다
+        self.no("이전 판", self.gate(self.merged(), action="deploy", previous=HEAD))
+        self.no("이전 판", self.gate(self.merged(), action="deploy", previous="previous"))
+        for command in ("", "npm run deploy -- --ref main", "npm run deploy"):   # 커밋을 받지 않는 명령은 다른 것을 내보낼 수 있다
+            self.state(row=ROW.replace("npm run deploy -- --ref <커밋>", command))
+            self.no("배포 명령", self.gate(self.merged(), action="deploy"))
+            self.yes(self.gate())   # 머지에는 배포 명령이 필요 없다
         self.state(row=ROW.replace("merge, deploy", "merge"))
-        self.no("켜짐", self.gate(merged, action="deploy"))
+        self.no("켜짐", self.gate(self.merged(), action="deploy"))
 
     def test_delete_and_send_never_pass(self):
         """삭제·발송·게시는 켜져 있어도 묻는다. gate.py는 그런 행동을 받지 않는다."""
@@ -689,18 +780,38 @@ class Auto(Base):
         self.no("PR", self.gate(pr={}))
 
     def test_push_only_when_on_and_only_for_ship(self):
-        self.no("켜짐", self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None))
+        self.no("켜짐", self.gate(action="push", **PUSH))
         self.state(row=ROW.replace("merge, deploy", "push"), rule=RULE.replace("merge·deploy", "push"))
-        proc = self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("- push와 PR: 묻지 않고 한다(규칙: 2026-01-10, 2026-01-18 10:00). 강제 push는 하지 않는다", proc.stdout)
-        self.assertIn("acme-web/pay-fix 자동(push) | 규칙: 2026-01-10 |", proc.stdout)
+        out = self.yes(self.gate(action="push", **PUSH))
+        self.assertIn("- push와 PR: 묻지 않고 한다(규칙: 2026-01-10, 2026-01-18 10:00). 강제 push는 하지 않는다. "
+                      f"push할 때마다 직전에 돌려 `예`일 때만 한다: {self.again('push')}\n", out)
+        self.assertIn("acme-web/pay-fix 자동(push) | 규칙: 2026-01-10 |", out)
         self.no("켜짐", self.gate())   # push를 켰다고 머지가 열리지 않는다
         self.task("api-scan", DONE, kind="scout")
         proc = subprocess.run([sys.executable, "-I", str(GATE), "--task", "api-scan", "--action", "push", "--home", str(self.home)],
                               capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("[아니오] ship 작업", proc.stdout)
+
+    def test_the_worker_checks_again_right_before_acting(self):
+        """줄을 받은 뒤에 사용자가 껐으면 작업자의 직전 확인이 아니오를 낸다. 머지·배포·push·돈 모두 같다."""
+        everything = ROW.replace("merge, deploy", "merge, deploy, push, words").replace("| |\n", "| 표지 한 번 200크레딧 |\n")
+        rule = RULE.replace("merge·deploy", "merge·deploy·push·words·spend")
+        said = "- 2026-01-17 14:00 acme-web/pay-fix 승인(words) | 원문: \"이건 알아서 해\"\n"
+        self.state(everything, rule + said)
+        for action, basis in (("merge", "rule"), ("deploy", "rule"), ("push", "rule"), ("spend", "rule"), ("merge", "words"), ("push", "words")):
+            with self.subTest(action=action, basis=basis):
+                self.state(everything, rule + said)
+                proc = self.gate(action=action, basis=basis, still_on=True, **PUSH)
+                self.assertEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("아직 켜져 있나(실행 직전 확인): 예", proc.stdout)
+                self.assertNotIn("적을 줄", proc.stdout)
+                self.state(everything, rule + said + "- 2026-01-18 10:30 acme-web 규칙 끔() | 원문: \"자동은 다 꺼\"\n")
+                self.no("켜짐", self.gate(action=action, basis=basis, still_on=True, **PUSH))
+                self.state(row="", rule=rule + said)   # 표의 줄만 지웠어도 같다
+                self.no("켜짐", self.gate(action=action, basis=basis, still_on=True, **PUSH))
+        self.state(everything, rule + said + "- 2026-01-18 10:30 acme-web/pay-fix 철회 | 원문: \"잠깐\"\n")
+        self.no("알아서 해", self.gate(action="push", basis="words", still_on=True, **PUSH))
 
     def test_do_as_you_see_fit_needs_words_and_the_same_conditions(self):
         """'알아서 해'는 words를 켠 프로젝트에서만, 머지 조건은 그대로 본다."""
@@ -715,26 +826,28 @@ class Auto(Base):
         self.no("알아서 해", self.gate(basis="words"))
         self.state(on["row"], on["rule"] + said.rstrip("\n") + " | 철회 14:20 \"잠깐\"\n")
         self.no("알아서 해", self.gate(basis="words"))
+        self.state(on["row"], on["rule"] + said + "- 2026-01-17 14:20 acme-web/pay-fix 결정 | 물음: 계속할까 | 원문: \"잠깐, 아까 말은 철회\"\n")
+        self.no("알아서 해", self.gate(basis="words"))   # 뒤에 덧붙인 철회도 철회다
         self.state(on["row"], on["rule"] + said)
-        proc = self.gate(basis="words")
-        self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn('원문: "<알아서 하라는 말 전체>" | 행동: merge |', proc.stdout)
-        self.assertIn("  시험: npm run smoke\n  되돌리기:", proc.stdout)
+        out = self.yes(self.gate(basis="words"))
+        self.assertIn('- 2026-01-18 10:00 원문: "이건 알아서 해"(decisions.md 2026-01-17 14:00) | 행동: merge |', out)   # 자리표시자가 아니라 받은 말 그대로
+        self.assertIn("  시험: npm run smoke\n  되돌리기:", out)
+        self.assertIn(f"  직전 확인: {self.again('merge', 'words')}\n", out)
         self.no("CI", self.gate(self.pr(statusCheckRollup=[]), basis="words"))
         self.no("막는 지적", self.gate(basis="words", blocking="2"))
         self.no("켜짐", self.gate())   # words만 켰으면 말 없이 하는 머지는 열리지 않는다
 
     def test_an_old_yes_is_reused_only_for_the_same_target(self):
-        """지난 '응'은 같은 커밋(또는 기준 브랜치만 합친 것)에만 다시 쓴다."""
+        """지난 '응'은 같은 PR의 같은 커밋(또는 기준 브랜치만 합친 것)에만 다시 쓴다."""
         asked = f"- 2026-01-17 14:32 acme-web/pay-fix 승인(merge) | 물음: PR #12(head {HEAD[:7]})를 main에 머지 | 원문: \"응 머지해\" | 사용: 실패\n"
         only = {"basis": "yes"}
         on = {"row": ROW.replace("merge, deploy", "words"), "rule": RULE.replace("merge·deploy", "words")}
         self.state(on["row"], on["rule"] + asked)
-        proc = self.gate(approved=HEAD, **only)
-        self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn('원문: "<지난 답 전체>"(다시 씀) | 행동: merge |', proc.stdout)
-        self.assertIn("acme-web/pay-fix 승인 다시 씀(merge)", proc.stdout)
-        self.assertIn("  시험: npm run smoke\n  되돌리기:", proc.stdout)   # 건너뛰는 것은 다시 묻는 일뿐이다
+        out = self.yes(self.gate(approved=HEAD, **only))
+        self.assertIn('원문: "응 머지해"(다시 씀, decisions.md 2026-01-17 14:32) | 행동: merge |', out)
+        self.assertIn("acme-web/pay-fix 승인 다시 씀(merge)", out)
+        self.assertIn("  시험: npm run smoke\n  되돌리기:", out)   # 건너뛰는 것은 다시 묻는 일뿐이다
+        self.assertIn(f"  직전 확인: {self.again('merge', 'yes', '--approved', HEAD)}\n", out)
         self.no("같은 대상", self.gate(self.pr(headRefOid=OTHER), approved=HEAD, reviewed=OTHER, **only))
         for name, pr, opts in (("CI", self.pr(statusCheckRollup=[]), {}), ("막는 지적", None, {"blocking": "2"}),
                                ("되돌릴 수 없는 변경", None, {"irreversible": "yes"}),
@@ -744,40 +857,48 @@ class Auto(Base):
         self.no("지난 승인", self.gate(self.pr(headRefOid=OTHER), approved=OTHER, reviewed=OTHER, **only))   # 물은 적 없는 커밋
         self.no("지난 승인", self.gate(**only))
         self.no("지난 승인", self.gate(approved="3", **only))
-        self.state(on["row"], on["rule"] + "- 2026-01-17 14:32 demo-api/other 결정 | 원문: \"aaaaaaa 보류\"\n")
-        self.no("지난 승인", self.gate(approved=HEAD, **only))   # 커밋 글자가 다른 줄에 있다고 승인이 되지 않는다
-        self.state(on["row"], on["rule"] + asked.replace("pay-fix", "other-task"))
-        self.no("지난 승인", self.gate(approved=HEAD, **only))   # 다른 작업에서 받은 "응"은 쓰지 못한다
-        self.state(on["row"], on["rule"] + asked.replace("사용: 실패", "사용: 철회"))
-        self.no("지난 승인", self.gate(approved=HEAD, **only))
+        for other in (asked.replace("PR #12", "PR #21"), asked.replace("PR #12", "PR #123"), asked.replace("pay-fix", "other-task"),
+                      asked.replace("사용: 실패", "사용: 철회"), asked + "- 2026-01-17 15:00 acme-web/pay-fix 철회 | 원문: \"잠깐\"\n",
+                      "- 2026-01-17 14:32 demo-api/other 결정 | 원문: \"PR #12 aaaaaaa 보류\"\n"):
+            with self.subTest(other=other[:60]):   # 다른 PR에 받은 답, 다른 작업의 답, 철회된 답, 글자만 같은 줄
+                self.state(on["row"], on["rule"] + other)
+                self.no("지난 승인", self.gate(approved=HEAD, **only))
         self.state(rule=RULE + asked)   # words가 꺼져 있으면 예전처럼 다시 묻는다
         self.no("켜짐", self.gate(approved=HEAD, **only))
 
-    def test_spend_is_a_note_not_a_switch(self):
-        """써도 되는 것만 적은 줄은 머지·배포·push를 열지 않는다."""
-        self.state(row="| acme-web | 2026-01-10 | | | | 미리 보기 이미지, 한 번에 200크레딧까지 |\n")
-        self.assertIn("묻지 않고: acme-web 써도 되는 것: 미리 보기 이미지, 한 번에 200크레딧까지 (2026-01-10 켬, decisions.md에 그 날의 spend 규칙이 없어", self.board())
+    def test_spend_needs_its_own_rule(self):
+        """써도 되는 것만 적은 줄은 머지·배포·push를 열지 않고, 돈도 spend를 켠 말이 있을 때만 연다."""
+        row = "| acme-web | 2026-01-10 | | | | | 미리 보기 이미지, 한 번에 200크레딧까지 |\n"
+        self.state(row=row)
+        self.assertIn("묻지 않고: acme-web 써도 되는 것: 미리 보기 이미지, 한 번에 200크레딧까지 (2026-01-10 켬, decisions.md에 그 날의 spend 규칙이 없거나", self.board())
         self.no("켜짐", self.gate())
-        self.no("켜짐", self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None))
-        for action in ("spend", "pay"):
-            self.assertEqual(self.gate(action=action).returncode, 2)
+        self.no("켜짐", self.gate(action="push", **PUSH))
+        self.no("켜짐", self.gate(action="spend", **PUSH))   # 머지·배포를 켠 말은 돈을 켠 말이 아니다
+        self.state(row=row, rule=RULE.replace("merge·deploy", "spend"))
+        out = self.yes(self.gate(action="spend", **PUSH))
+        self.assertIn("- 돈·크레딧: 묻지 않고 쓴다(규칙: 2026-01-10, 2026-01-18 10:00). 써도 되는 것: 미리 보기 이미지, 한 번에 200크레딧까지. "
+                      f"여기 적힌 일에만, 적힌 한도 안에서만 쓴다. 쓸 때마다 직전에 돌려 `예`일 때만 쓴다: {self.again('spend')}\n", out)
+        self.assertIn("acme-web/pay-fix 자동(spend) | 규칙: 2026-01-10 |", out)
+        self.state(rule=RULE.replace("merge·deploy", "merge·deploy·spend"))   # 표에 써도 되는 것이 없다
+        self.no("켜짐", self.gate(action="spend", **PUSH))
+        self.assertEqual(self.gate(action="spend", basis="words", **PUSH).returncode, 2)   # "알아서 해"로 돈은 열리지 않는다
+        self.assertEqual(self.gate(action="pay").returncode, 2)
 
     def test_git_reads_only_what_is_already_here(self):
-        """커밋 비교는 받아 둔 객체로만 한다. 원격에서 받아 오거나 변환 드라이버를 돌리지 않는다."""
+        """커밋 비교는 받아 둔 객체로만 한다. 원격에서 받아 오지 않고 물려받은 GIT_ 환경 변수로 아무 데나 쓰지 않는다."""
         calls = []
 
         def fake(cmd, **kw):
             calls.append((cmd, kw))
-            return subprocess.CompletedProcess(cmd, 0, stdout=b"1" * 40 + b" " + b"0" * 40 + b"\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"1" * 40 + b"\n")
 
-        with mock.patch.object(gate.subprocess, "run", fake):
-            self.assertEqual(gate.change_id("repo", OTHER, HEAD), "1" * 40)
-        diff = next(cmd for cmd, _ in calls if "diff" in cmd)
-        self.assertTrue({"--no-ext-diff", "--no-textconv"} <= set(diff))
-        self.assertIn("--verbatim", calls[-1][0])
+        with mock.patch.object(gate.subprocess, "run", fake), mock.patch.dict(os.environ, {"GIT_TRACE": "/x/trace", "GIT_DIR": "/x/other"}):
+            self.assertEqual(gate.change_id("repo", OTHER, HEAD), hashlib.sha256(b"1" * 40 + b"\n").hexdigest())
+        self.assertEqual([cmd[5] for cmd, _ in calls], ["merge-base", "diff-tree"])   # 내용을 풀어 보는 diff는 돌리지 않는다
         for cmd, kw in calls:
             self.assertEqual(cmd[3:5], ["-c", "protocol.allow=never"])
-            self.assertEqual(kw["env"]["GIT_NO_LAZY_FETCH"], "1")
+            self.assertEqual({k: v for k, v in kw["env"].items() if k.startswith("GIT_")},
+                             {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
 
     def test_gate_does_not_write(self):
         before = sorted((str(p), p.stat().st_mtime_ns) for p in self.home.rglob("*"))
@@ -797,12 +918,15 @@ class AutoDocs(unittest.TestCase):
             self.assertIn(need, step6)
         table = self.read("assets/projects.md").split("## 묻지 않고 하는 것")[1]
         self.assertEqual(re.sub(r"<!--.*?-->", "", table, flags=re.S).strip(),
-                         "| 이름 | 켠 날 | 하는 것 | 배포 뒤 시험 | 되돌리기 | 써도 되는 것 |\n|---|---|---|---|---|---|")
+                         "| 이름 | 켠 날 | 하는 것 | 저장소 | 배포 명령 | 배포 뒤 시험 | 써도 되는 것 |\n|---|---|---|---|---|---|---|")
+        self.assertEqual(tuple(c.strip() for c in table.strip().splitlines()[-2].strip("|").split("|")), inbox.AUTO_COLS)   # 틀의 머리가 스크립트가 읽는 머리다
 
     def test_one_place_to_turn_it_on(self):
         doc = self.read("references/auto.md")
         on = doc.split("## 켜는 곳은 하나")[1].split("\n## ")[0]
-        for need in ("사용자가 켜라고 말했을 때만", "스스로 켜지 않는다", "`decisions.md`에 원문으로", "`## 묻지 않고 하는 것` 표", "꺼진 것으로 본다"):
+        for need in ("사용자가 켜라고 말했을 때만", "스스로 켜지 않는다", "`decisions.md`에 원문으로", "`## 묻지 않고 하는 것` 표", "꺼진 것으로 본다",
+                     "규칙 켬(merge·deploy)", "규칙 끔(<끈 것>)", "코드 블록 안의 표도 꺼진 것으로",
+                     "열린 brief에서 `결과: 아직`인 묻지 않고 하는 줄은 `철회`로 바꾸고"):
             self.assertIn(need, on)
         for field in ("state", "isDraft", "url", "headRefOid", "baseRefName", "baseRefOid", "mergeable", "mergeStateStatus", "statusCheckRollup", "files", "changedFiles", "mergeCommit"):
             self.assertIn(field, doc.split("```bash")[1].split("```")[0])   # gate.py가 읽는 칸을 예시 명령이 모두 받는다
@@ -812,13 +936,17 @@ class AutoDocs(unittest.TestCase):
         steps = self.read("references/auto.md").split("## 순서")[1].split("## ")[0]
         for need in ("시험이 실패하면 작업자가 `되돌리기:`를 한 번 실행하고", "무엇이 실패했고 무엇을 되돌렸는지 **지금 볼 것**에",
                      "되돌리기도 실패하면", "더 하지 않고 멈춘다", "보고 **맨 위**에", "한 줄은 한 번만 실행한다", "`--match-head-commit`",
-                     "실행한 뒤 시험 전에 끊겼으면", "다시 실행하지 않고", "같은 줄의 `시험:`부터 잇게 한다"):
+                     "실행한 뒤에 끊겼으면", "다시 실행하지 않고", "같은 줄의 `시험:`부터 잇게 한다",
+                     "시험이 실패했는데 되돌린 근거가 없으면 `되돌리기:`부터 잇게 한다", "`직전 확인:`을 돌리고", "밖에 반영된 것을 본 뒤 `시험:`을 돌린다"):
             self.assertIn(need, steps)
-        self.assertIn("묻지 않고 한 줄은 됐어도 시험 근거가 없으면 닫지 않고 시험부터 잇게 한다", self.read("SKILL.md").split("### 6.")[1])
+        self.assertIn("묻지 않고 한 줄은 시험이 통과한 근거가 없으면 닫지 않고 시험부터(실패했으면 되돌리기부터) 잇게 한다", self.read("SKILL.md").split("### 6.")[1])
         worker = self.read("references/worker.md").split("## 승인받은 행동")[1].split("## ")[0]
-        for need in ("`규칙:` 줄은 `시험:`과 `되돌리기:`도 있어야 한다", "시험이 실패하면 `되돌리기:`를 한 번 실행하고",
-                     "무엇이 실패했고 무엇을 되돌렸는지", "되돌리기도 실패하면 더 하지 않고 `needs-human`", "\"롤백 실패\"",
-                     "그 줄 바로 아래 들여 쓴 줄", "그 시험을 돌린 근거가 없으면 5번부터 잇는다"):
+        for need in ("`규칙:` 줄은 `시험:`과 `되돌리기:`도 있어야 한다", "`되돌리기:`를 한 번 실행하고",
+                     "무엇이 실패했고 무엇을 되돌렸는지", "되돌리면 안 되는 상태면 더 하지 않고 `needs-human`", "\"롤백 실패\"",
+                     "그 줄 바로 아래 들여 쓴 줄", "그 시험을 돌린 근거가 없으면 5번부터 잇는다", "되돌린 근거가 없으면 5번의 되돌리기부터 잇는다",
+                     "들여 쓴 `직전 확인:`이 있으면 그 명령을 돌려 `예`일 때만 한다", "PR이 향하는 기준 브랜치",
+                     "먼저 실행한 것이 밖에 반영됐는지 본다", "머지 큐에 들어갔거나 배포가 도는 중이면 반영될 때까지 기다린다",
+                     "반영을 확인하지 못했으면 시험이 통과해도 통과로 치지 않고", "지금 밖에 나가 있는 것이 이 줄이 내보낸 것인지 보고"):
             self.assertIn(need, worker)
         self.assertIn("AFTER:", self.read("references/worker.md").split("## 끝낼 때")[1])
         table = self.read("references/dispatch.md").split("## 결과를 받으면")[1].split("## ")[0]
@@ -854,7 +982,10 @@ class AutoDocs(unittest.TestCase):
     def test_templates_carry_the_new_lines(self):
         self.assertIn("규칙: <켠 날>(또는 원문: \"<알아서 하라는 말>\") | 행동: <merge | deploy>", self.read("assets/brief.md"))
         self.assertIn("자동(merge·deploy·push·spend) | 규칙: <켠 날>", self.read("assets/decisions.md"))
-        self.assertIn("규칙(<켠 것만: merge·deploy·push·words·spend>) | 원문:", self.read("assets/decisions.md"))
+        self.assertIn("규칙 켬(<켠 것만: merge·deploy·push·words·spend>) | 원문:", self.read("assets/decisions.md"))
+        self.assertIn("규칙 끔(<끈 것만. 비우면 모두>) | 원문:", self.read("assets/decisions.md"))
+        self.assertIn("<프로젝트>/<작업> 철회 | 원문:", self.read("assets/decisions.md"))
+        self.assertIn("       직전 확인: <작업자가 실행 직전에 돌릴 gate.py 명령>", self.read("assets/brief.md"))
         self.assertIn("<프로젝트>/<작업> 승인(words) | 원문:", self.read("assets/decisions.md"))
         self.assertIn("\n       시험: <머지·배포 뒤 돌릴 것>\n       되돌리기: <시험이 실패하면 돌릴 것>", self.read("assets/brief.md"))
 
@@ -867,7 +998,8 @@ class AutoDocs(unittest.TestCase):
         self.assertIn("표에 `words`를 켠 프로젝트에서는", default)
         words = self.read("references/auto.md").split("\n## 승인으로 받는 말")[1].split("\n## ")[0]
         for need in ("`words`가 켜진 프로젝트에서만", "꺼져 있으면 둘 다 승인이 아니다", "그 말이 나온 작업의 push·PR·머지·배포까지",
-                     "다른 작업으로 넓히지 않는다", "`--basis words`", "--basis yes --approved <승인받은 커밋>", "patch-id가 같은 것",
+                     "다른 작업으로 넓히지 않는다", "`--basis words`", "--basis yes --approved <승인받은 커밋>", "기준 브랜치만 합친 것", "그 PR 번호, 그 커밋(7자 이상)과 함께",
+                     "`gate.py`가 그 줄의 원문을 찾아 새 줄에 그대로 옮겨 낸다", "<프로젝트>/<작업> 철회",
                      "<프로젝트>/<작업> 승인(words)", "다시 묻는 일 하나를 건너뛰는 것뿐", "철회되지 않았어야 한다",
                      "침묵", "되묻기", "\"나중에\"", "다른 작업의 \"응\"", "적힌 \"승인됨\"", "삭제·외부 전송·게시·결제는 이 말들로 열리지 않는다"):
             self.assertIn(need, words)
@@ -877,14 +1009,15 @@ class AutoDocs(unittest.TestCase):
         self.assertIn("사용자가 이 작업에서 말했거나 그 프로젝트에 `push`를 켜 두었을 때만", skill.split("### 2.")[1].split("### 3.")[0])
         push = self.read("references/auto.md").split("\n## push와 PR")[1].split("\n## ")[0]
         for need in ("`push`가 켜진 프로젝트에서는", "--action push", "그 ship 작업자 한 명", "강제 push는 하지 않는다", "꺼져 있으면 사용자가 그 작업에서 말했을 때만",
-                     "push할 때마다 직전에 같은 명령을 돌려 `예`일 때만", "끄면 열린 brief에서 그 줄을 지운다"):
+                     "push할 때마다 직전에 그 명령을 돌려 `예`일 때만", "끄면 열린 brief에서 그 줄을 지운다"):
             self.assertIn(need, push)
-        self.assertIn("push할 때마다 직전에 `python3 -I <이 스킬 폴더>/scripts/gate.py --home <상태 폴더> --task <id> --action push`를 돌린다", self.read("references/worker.md"))
+        self.assertIn("push하거나 쓸 때마다 직전에 그 명령을 돌린다. `예`일 때만 하고, `아니오`거나 돌리지 못하면 하지 않고 `needs-decision`", self.read("references/worker.md"))
         self.assertIn("강제 push", self.read("references/worker.md"))
 
     def test_money_is_asked_unless_written_per_project(self):
         money = self.read("references/auto.md").split("\n## 돈·크레딧")[1].split("\n## ")[0]
-        for need in ("매번 묻는다", "`써도 되는 것`", "적힌 한도 안에서만", "`자동(spend)`", "미리 알 수 없는 값", "구독·요금제·결제 수단"):
+        for need in ("매번 묻는다", "`써도 되는 것`", "적힌 한도 안에서만", "`자동(spend)`", "미리 알 수 없는 값", "구독·요금제·결제 수단",
+                     "`규칙 켬(spend)` 줄도 있어야 한다", "--action spend", "표의 글을 손으로 옮기지 않는다", "쓸 때마다 직전에 줄에 적힌 확인 명령을 돌린다"):
             self.assertIn(need, money)
         self.assertIn("돈이나 크레딧이 드는 일은 brief의 `지시`나 `승인받은 행동`에 적힌 것만, 적힌 한도 안에서 한다", self.read("references/worker.md"))
         self.assertIn("`써도 되는 것`에 적힌 것만, 적힌 한도 안에서 묻지 않고 쓴다", self.read("SKILL.md"))
@@ -1364,7 +1497,7 @@ class RouteLog(Base):
         self.assertIn("  claude opus high: 2건 50%", out)
         self.assertIn("  claude sonnet medium: 1건 25%", out)
         self.assertIn("  codex 설정의 기본 모델 high: 1건 25%", out)
-        self.assertIn("공급자: claude 3건 75% · codex 1건 25% · 띄우지 못함 0건 0% · 보낼 곳 없음 0건 0%", out)
+        self.assertIn("공급자: claude 3건 75% · codex 1건 25% · 띄우지 못함 0건 0% · 띄울지 미정 0건 0% · 보낼 곳 없음 0건 0%", out)
         self.assertIn("난이도: high 0 · mid 3 · low 1 (직접 고름 1건)", out)
         self.assertIn("최근 5건(리뷰 제외) 가운데 Codex 1건: 기울기 규칙은 돌지 않는다", out)
         self.assertRegex(out, r"한도\(지금\): Claude 주간 \S+\(.*\) · Fable 주간 \S+\(.*\) · Codex 주간 ")
@@ -1376,11 +1509,15 @@ class RouteLog(Base):
     def test_stats_do_not_count_what_could_not_be_launched(self):
         """띄우지 못한 판정은 보낸 것으로 세지 않는다. 기울기 규칙이 세는 것과 같아야 한다."""
         self.seed("codex", spawn=False)
+        self.seed("codex", spawn=None)                 # 빈 메모리를 읽지 못해 띄울지 정하지 못한 판정
+        self.seed("claude", other_eyes=True)           # Codex 대신 다른 Claude 모델로 본 독립 리뷰
         self.seed("claude")
         out = self.route("--stats").stdout
-        self.assertIn("  띄우지 못함: 1건 50%", out)
-        self.assertIn("공급자: claude 1건 50% · codex 0건 0% · 띄우지 못함 1건 50% · 보낼 곳 없음 0건 0%", out)
+        self.assertIn("  띄우지 못함: 1건 25%", out)
+        self.assertIn("  띄울지 미정: 1건 25%", out)
+        self.assertIn("공급자: claude 2건 50% · codex 0건 0% · 띄우지 못함 1건 25% · 띄울지 미정 1건 25% · 보낼 곳 없음 0건 0%", out)
         self.assertIn("최근 1건(리뷰 제외) 가운데 Codex 0건", out)
+        self.assertEqual(route.recent_providers(route.read_log(self.home / "routing.log")[0], None), ["claude"])
 
     def test_no_answer_when_the_line_cannot_be_written(self):
         """기록하지 못한 판정으로 작업자를 띄우면 통계와 기울기 규칙이 틀어진다."""
@@ -1901,6 +2038,7 @@ class Usage(Base):
                 mock.patch.object(usage.time, "monotonic", lambda: clock[0]), mock.patch("builtins.print"):
             usage.main(["--herdr-agent", "x", "--codex-home", str(self.home), "--wait", "1.5", "--now", "2026-01-10T00:00:00+09:00"])
         self.assertEqual(len(limits), 2)
+        self.assertEqual(limits[0], 1.5)          # 첫 읽기도 --wait 안에서
         self.assertAlmostEqual(limits[1], 0.45)   # 다시 읽기는 남은 시간까지만 기다린다
         self.assertEqual([round(x, 2) for x in sleeps], [1, 0.4])
         self.assertLessEqual(clock[0], 1.5 + 1e-9)

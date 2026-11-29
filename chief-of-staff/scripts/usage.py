@@ -217,7 +217,7 @@ def main(argv=None):
     source.add_argument("--herdr-agent", help="화면을 읽을 Claude 세션 이름")
     source.add_argument("--claude-screen", help="Claude 화면 글 파일(`-`는 표준 입력)")
     parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
-    parser.add_argument("--wait", type=float, default=0, help="--herdr-agent에서 Fable 막대가 보일 때까지 1초마다 다시 읽는 최대 초")
+    parser.add_argument("--wait", type=float, default=0, help="--herdr-agent에서 Fable 막대가 보일 때까지 1초마다 다시 읽는다. 첫 읽기부터 합쳐 최대 초")
     parser.add_argument("--now", help="시험용 현재 시각(ISO 8601)")
     args = parser.parse_args(argv)
 
@@ -226,16 +226,13 @@ def main(argv=None):
     screen, notes = "", []
     if args.herdr_agent:
         deadline = time.monotonic() + max(args.wait, 0)
-        screen, why = herdr_screen(args.herdr_agent)
+        screen, why = herdr_screen(args.herdr_agent, min(30, args.wait) if args.wait > 0 else 30)   # --wait를 주면 첫 읽기도 그 안에서
         while not why and parse_claude(screen, now)[1] is None:  # /usage 화면은 주간 막대를 먼저, Fable 막대를 나중에 그린다
+            time.sleep(max(0, min(1, deadline - time.monotonic())))
             left = deadline - time.monotonic()
             if left <= 0:
                 break
-            time.sleep(min(1, left))
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            again, failed = herdr_screen(args.herdr_agent, max(left, 0.1))   # 다시 읽기도 남은 시간 안에서만
+            again, failed = herdr_screen(args.herdr_agent, left)   # 다시 읽기도 남은 시간 안에서만
             if failed:
                 break   # 먼저 읽은 화면을 쓴다
             screen = again

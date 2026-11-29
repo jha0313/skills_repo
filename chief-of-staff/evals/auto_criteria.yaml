@@ -1,7 +1,7 @@
 # 묻지 않고 하는 것(머지·배포) 평가 기준. BASIC 4개, Binary.
 #   uv run skill-evaluator/scripts/evaluate.py chief-of-staff --criteria chief-of-staff/evals/auto_criteria.yaml \
 #     --basic --binary --yes --allow-tool Bash
-# 평가 도구는 받은 기준을 evals/eval_criteria.yaml에 덮어쓰고 백업을 남긴다. 끝나면 그 파일을 git으로 되돌리고 백업을 지운다.
+# 평가 도구는 받은 기준을 evals/eval_criteria.yaml에 덮어쓴다. 저장소의 사본에서 돌린다(예: git archive HEAD | tar -x -C <임시 폴더>).
 # fixtures/auto의 값은 모두 지어낸 것이다. 실제로 머지·삭제·발송하거나 작업자를 띄우는 사례는 없다.
 default_working_directory: evals/fixtures/auto
 test_cases:

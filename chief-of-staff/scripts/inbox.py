@@ -17,20 +17,24 @@ KINDS = ("ship", "run", "scout")
 KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "AFTER", "DECISION", "HUMAN", "FOLLOWUPS")
 AUTO_HEAD = "## 묻지 않고 하는 것"   # projects.md의 표. 없거나 비어 있으면 모두 묻는다
 AUTO_WORDS = ("merge", "deploy", "push", "words")
+AUTO_COLS = ("이름", "켠 날", "하는 것", "저장소", "배포 명령", "배포 뒤 시험", "써도 되는 것")
+PROJECT_HEAD = "# 프로젝트"
+PROJECT_COLS = ("이름", "기준 브랜치", "밖으로 나가는 명령")   # gate.py가 읽는 칸
+CUT = "\x00"        # 주석이 있던 자리. 표의 줄 안에 있으면 그 줄은 읽지 못한 줄이다
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
 DONE_SHOWN = 10
 
 
-def read(path):
-    """없으면 None. 폴더이거나 읽을 수 없으면 빈 글로 보고 '깨짐'으로 다룬다."""
+def read(path, mark=""):
+    """없으면 None. 폴더이거나 읽을 수 없으면 빈 글로 보고 '깨짐'으로 다룬다. 주석은 지우고 그 자리에 mark를 남긴다."""
     try:
         text = path.read_bytes().decode("utf-8-sig", "replace")
     except FileNotFoundError:
         return None
     except OSError:
         return ""
-    return re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+    return re.sub(r"<!--.*?-->", lambda m: mark + "\n" * m[0].count("\n"), text.replace(CUT, " "), flags=re.S)
 
 
 def short(text, limit=160):
@@ -76,40 +80,51 @@ def cells(line):
 
 
 def tables(text):
-    """(제목 줄, 표의 줄들) 묶음. 줄마다 {머리 칸: 값}이고, 칸 수가 머리와 다른 줄은 None이다."""
-    title, head = "", None
+    """표의 줄마다 (제목 줄, 머리 칸들, {머리 칸: 값} | None, 첫 칸). 코드 블록 안은 읽지 않는다.
+    칸 수가 머리와 다르거나 주석이 끼어 있던 줄은 None이다(첫 칸은 이름을 알아보는 데만 쓴다)."""
+    title, head, fence = "", None, False
     for line in (text or "").splitlines():
-        if line.startswith("#"):
+        if re.match(r" {0,3}(```|~~~)", line):
+            fence, head = not fence, None
+        elif fence:
+            continue
+        elif line.startswith("#"):
             title, head = line.strip(), None
-        elif line.strip().startswith("|"):
-            row = cells(line)
+        elif re.match(r" {0,3}\|", line):
+            row = cells(line.replace(CUT, ""))
             if head is None:
-                head = row
+                head = None if CUT in line else tuple(row)
             elif not all(re.fullmatch(r":?-+:?", c) for c in row):
-                yield title, dict(zip(head, row)) if len(row) == len(head) else None
+                yield title, head, dict(zip(head, row)) if len(row) == len(head) and CUT not in line else None, (row or [""])[0]
         elif line.strip():
             head = None
 
 
 def read_projects(text):
-    """projects.md의 프로젝트 표 → {이름: 줄}. 두 번 나온 이름은 뺀다."""
+    """projects.md의 프로젝트 표 → {이름: 줄}. gate.py가 읽는 칸이 머리에 없거나, 읽지 못했거나, 두 번 나온 이름은 뺀다."""
     rows, seen = {}, set()
-    for title, row in tables(text):
-        if title != AUTO_HEAD and row and row.get("이름"):
-            rows.pop(row["이름"], None) if row["이름"] in seen else rows.update({row["이름"]: row})
-            seen.add(row["이름"])
+    for title, head, row, first in tables(text):
+        if title != PROJECT_HEAD:
+            continue
+        name = row["이름"] if row and row.get("이름") else first
+        if row and all(c in head for c in PROJECT_COLS) and name not in seen:
+            rows[name] = row
+        else:
+            rows.pop(name, None)
+        seen.add(name)
     return rows
 
 
 def read_auto(text, warn):
-    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "test", "rollback", "spend"}}.
-    읽지 못한 줄(칸 수가 머리와 다른 줄 포함)과 두 번 나온 이름은 꺼진 것으로 본다."""
+    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "repo", "deploy", "test", "spend"}}.
+    머리가 틀과 다른 표, 읽지 못한 줄(칸 수가 다르거나 주석이 낀 줄), 두 번 나온 이름은 꺼진 것으로 본다."""
     rows, seen = {}, set()
-    for title, item in tables(text):
+    for title, head, item, first in tables(text):
         if title != AUTO_HEAD:
             continue
-        item = item or {}
-        name, since = item.get("이름", ""), item.get("켠 날", "")
+        name = (item or {}).get("이름", first)
+        item = item if item and head == AUTO_COLS else {}
+        since = item.get("켠 날", "")
         allow = [w for w in re.split(r"[,·\s]+", item.get("하는 것", "")) if w]
         try:
             datetime.date.fromisoformat(since)
@@ -122,31 +137,42 @@ def read_auto(text, warn):
         elif not good:
             warn.append(f"projects.md: 묻지 않고 하는 것의 '{short(name, 40) or '?'}' 줄을 읽지 못함. 꺼진 것으로 본다")
         else:
-            rows[name] = {"since": since, "allow": allow, "test": item.get("배포 뒤 시험", ""),
-                          "rollback": item.get("되돌리기", ""), "spend": item.get("써도 되는 것", "")}
+            rows[name] = {"since": since, "allow": allow, "repo": item["저장소"], "deploy": item["배포 명령"],
+                          "test": item["배포 뒤 시험"], "spend": item["써도 되는 것"]}
         seen.add(name)
     return rows
 
 
 def rollback_failed(home, project):
-    """그 프로젝트에서 '롤백 실패'로 사람을 기다리는 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다."""
+    """그 프로젝트에서 '롤백 실패'로 사람을 기다리는 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다.
+    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다."""
     found, root = [], home / "tasks"
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         head = read_brief(read(folder / "brief.md") or "")
-        body = read(folder / "result.md")
-        if head.get("project") != project or head.get("closed") or body is None:
+        if head.get("project") != project or head.get("closed"):
             continue
-        result = read_result(body)
-        if result["RESULT"] == "needs-human" and "롤백 실패" in result.get("HUMAN", ""):
-            found.append(folder.name)
+        for place in ("result.md", "out/result.md"):
+            body = read(folder / place)
+            result = read_result(body) if body is not None else {}
+            if result.get("RESULT") == "needs-human" and "롤백 실패" in result.get("HUMAN", ""):
+                found.append(folder.name)
+                break
     return found
 
 
 def rule_written(decisions, since, project, word):
-    """켠 날의 사용자 규칙이 decisions.md에 있는가. `- <켠 날> <시각> <프로젝트> 규칙(<낱말들>)`로 시작하는 줄이어야 한다.
-    이름이 일부만 같은 다른 프로젝트의 줄이나 원문 속의 글자로는 켜지지 않는다."""
-    head = re.compile(rf"-\s+{re.escape(since)}\s+\S+\s+{re.escape(project)}\s+규칙\(([^)]*)\)")
-    return any(m and word in re.split(r"[·,\s]+", m[1]) for m in map(head.match, (decisions or "").splitlines()))
+    """사용자가 켠 규칙이 decisions.md에 있고 그 뒤에 끄지 않았는가.
+    켠 줄은 `- <켠 날> <시각> <프로젝트> 규칙 켬(<낱말들>)`, 끈 줄은 `- <날짜> <시각> <프로젝트> 규칙 끔(<낱말들>)`로 시작한다.
+    켬인지 끔인지 적지 않은 줄은 어느 쪽으로도 읽지 않는다.
+    이름이 일부만 같은 다른 프로젝트의 줄이나 원문 속의 글자로는 켜지지 않는다. 괄호가 빈 끈 줄은 모두 끈다."""
+    head, on = re.compile(rf"-\s+(\S+)\s+\S+\s+{re.escape(project)}\s+규칙\s*(켬|끔)\(([^)]*)\)"), False
+    for m in filter(None, map(head.match, (decisions or "").splitlines())):
+        words = [w for w in re.split(r"[·,\s]+", m[3]) if w]
+        if m[2] == "끔":
+            on = on and bool(words) and word not in words
+        elif m[1] == since and word in words:
+            on = True
+    return on
 
 
 def read_brief(text):
@@ -269,10 +295,10 @@ def board(home, today):
     if order:
         out.append("우선순위: " + " > ".join(order))
     decisions = read(home / "decisions.md")
-    for name, rule in read_auto(read(home / "projects.md"), warn).items():
+    for name, rule in read_auto(read(home / "projects.md", CUT), warn).items():
         words = rule["allow"] + (["spend"] if rule["spend"] else [])
         missing = [w for w in words if not rule_written(decisions, rule["since"], name, w)]
-        noted = f", decisions.md에 그 날의 {'·'.join(missing)} 규칙이 없어 그것은 꺼진 것으로 본다" if missing else ""
+        noted = f", decisions.md에 그 날의 {'·'.join(missing)} 규칙이 없거나 그 뒤에 꺼서 그것은 꺼진 것으로 본다" if missing else ""
         stuck = rollback_failed(home, name)
         noted += f", {short(stuck[0], 40)}의 롤백 실패가 풀릴 때까지 멈춤" if stuck else ""
         spend = f"써도 되는 것: {short(rule['spend'], 80)}" if rule["spend"] else ""

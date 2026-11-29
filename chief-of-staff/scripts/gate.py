@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
-"""머지·배포·push를 묻지 않고 해도 되는지 조건을 하나씩 확인한다. 표준 라이브러리만, 네트워크 없음.
+"""머지·배포·push·돈 쓰기를 묻지 않고 해도 되는지 조건을 하나씩 확인한다. 표준 라이브러리만, 네트워크 없음.
 읽기만 한다. 실행하지 않고 파일을 쓰지 않는다. git은 읽는 명령만, 이미 받아 둔 객체로만 돌린다.
 
   gh pr view <URL> --json state,isDraft,url,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,statusCheckRollup,files,changedFiles,mergeCommit > pr.json
   gate.py --task <id> --action merge --pr pr.json --reviewed <리뷰한 커밋> --review <판정 파일> --blocking 0 --irreversible no
-  gate.py --task <id> --action deploy --pr pr.json --commit <배포할 커밋> --irreversible no
+  gate.py --task <id> --action deploy --pr pr.json --commit <배포할 커밋> --previous <지금 나가 있는 커밋> --irreversible no
   gate.py --task <id> --action push
+  gate.py --task <id> --action spend
 
 --pr           gh가 낸 PR JSON 파일(`-`는 표준 입력). 방금 읽은 것을 준다
 --reviewed     리뷰어가 본 head 커밋(7자 이상). 지금 head와 다르면 기준 브랜치만 합친 것인지 본다
 --review       리뷰 판정 원문 파일. --blocking은 거기 남은 막는 지적 수
 --irreversible 되돌릴 수 없는 변경(DB·비밀값·환경 변수·결제)이 있나. diff를 읽고 yes | no로 답한다
+--previous     (deploy) 지금 나가 있는 커밋. 시험이 실패하면 이 커밋으로 되돌린다
 --repo         커밋을 비교할 저장소(기본은 brief의 workspace)
 --basis        무엇을 근거로 묻지 않나. 어느 것이든 아래 조건은 똑같이 본다
                rule(기본)  표에 그 행동이 켜져 있다
                words       표에 `words`가 켜져 있고, 이 작업에서 받은 "알아서 해"가 decisions.md에 `<프로젝트>/<작업> 승인(words)`로 적혀 있다
-               yes         표에 `words`가 켜져 있고, 같은 행동에 받은 지난 승인이 `<프로젝트>/<작업> 승인(<행동>)`과 --approved의 커밋으로 적혀 있다
+               yes         표에 `words`가 켜져 있고, 같은 행동에 받은 지난 승인이 `<프로젝트>/<작업> 승인(<행동>)` 줄에 그 PR·커밋과 함께 적혀 있다(--approved)
+--still-on     작업자가 실행 직전에 돌린다. 아직 켜져 있는지만 본다(켜짐, 프로젝트, 받은 말, 멈춤 없음)
 
 종료 코드 0은 모든 조건이 "예"다. brief와 decisions.md에 적을 줄을 함께 낸다.
 1은 하나라도 "아니오"다. 고치게 하거나 사용자에게 묻는다. 2는 입력을 읽지 못한 것이다.
 켜는 곳은 상태 폴더 projects.md의 '묻지 않고 하는 것' 표 하나다. 표가 없거나 비어 있으면 늘 1이다.
-삭제·발송·게시·결제 같은 행동은 받지 않는다.
+삭제·발송·게시·결제 수단 변경 같은 행동은 받지 않는다.
 """
 import argparse
 import datetime
@@ -28,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -36,13 +40,15 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inbox  # noqa: E402
 
-ACTIONS = ("merge", "deploy", "push")
+ACTIONS = ("merge", "deploy", "push", "spend")
 PASSED, NOT_RUN = ("SUCCESS",), ("NEUTRAL", "SKIPPED")
 SHA = r"[0-9a-f]{7,40}"
-PR_URL = r"https://[\w.-]+/[\w.-]+/[\w.-]+/pull/\d+"
+REPO_URL = r"https://[\w.-]+/[\w.-]+/[\w.-]+"
+PR_URL = REPO_URL + r"/pull/\d+"
+COMMIT = "<커밋>"     # 표의 배포 명령에서 커밋이 들어갈 자리
 MERGE_READY = ("CLEAN", "HAS_HOOKS")  # 보호 규칙이 막거나(BLOCKED) 뒤처졌거나(BEHIND) 검사가 안 끝났으면 아니다
 # 이름만 보고 거르는 것이다. 통과해도 --irreversible의 답은 따로 받는다
-RISKY = re.compile(r"(^|/)(migrations?|migrate)(/|$)|\.sql$|schema\.prisma$|(^|/)\.env|(^|/)secrets?(/|\.|$)"
+RISKY = re.compile(r"(^|/)(migrations?|migrate)(/|$)|\.sql$|(^|/)schema(\.|/|$)|(^|/)\.env|(^|/)secrets?(/|\.|$)"
                    r"|(^|[/_.-])(billing|payments?|checkout)([/_.-]|$)", re.I)
 GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
@@ -53,15 +59,17 @@ def same(a, b):
 
 
 def change_id(repo, base, commit):
-    """기준에서 갈라진 뒤의 변경 전체를 공백까지 그대로 본 patch-id. 재지 못하면 None.
-    없는 객체를 받아 오지 않고(partial clone), 변환 드라이버와 바깥 diff 도구를 쓰지 않는다."""
+    """기준에서 갈라진 뒤 바뀐 파일의 목록과 앞뒤 내용(blob 이름)의 지문. 재지 못하면 None.
+    내용을 풀어 비교하지 않으니 변환 드라이버나 바깥 diff 도구가 돌지 않는다. 없는 객체를 받아 오지 않고,
+    물려받은 GIT_* 환경 변수(추적 파일, 다른 저장소 지정)는 넘기지 않는다."""
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **GIT_ENV}
     try:
-        def git(*args, data=None):
-            return subprocess.run(["git", "-C", repo, "-c", "protocol.allow=never", *args], input=data, capture_output=True,
-                                  check=True, timeout=60, env={**os.environ, **GIT_ENV}).stdout
+        def git(*args):
+            return subprocess.run(["git", "-C", repo, "-c", "protocol.allow=never", *args], capture_output=True,
+                                  check=True, timeout=60, env=env).stdout
         fork = git("merge-base", base, commit).decode().strip()
-        diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--full-index", fork, commit)
-        return (git("patch-id", "--verbatim", data=diff).decode().split() or [None])[0]
+        changed = git("diff-tree", "-r", "--no-renames", "--no-commit-id", fork, commit)
+        return hashlib.sha256(changed).hexdigest() if changed.strip() else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
@@ -93,13 +101,28 @@ def same_change(args, head, pr, seen):
         ids = [change_id(repo, base, c) for c in (seen, pr_head)]
     ok = bool(ids[0]) and ids[0] == ids[1]
     return ok, f"head가 {(seen or '?')[:7]} → {pr_head[:7] or '?'}로 바뀌었고 " + (
-        "기준 브랜치에서 갈라진 뒤의 변경이 공백까지 같다(기준 브랜치만 합쳤다)" if ok else "변경이 다르거나 재지 못했다")
+        "기준 브랜치에서 갈라진 뒤 바뀐 파일과 그 내용이 모두 같다(기준 브랜치만 합쳤다)" if ok else "변경이 다르거나 재지 못했다")
 
 
-def noted(decisions, who, what, also=""):
-    """decisions.md에 `- <날짜> <시각> <프로젝트>/<작업> 승인(<what>)`로 시작하고 also가 든, 철회되지 않은 줄이 있는가."""
+def noted(decisions, who, what, *also):
+    """decisions.md에서 `- <날짜> <시각> <프로젝트>/<작업> 승인(<what>)`로 시작하고 also(정규식)가 모두 맞는 마지막 줄.
+    그 줄이나 그 뒤에 그 작업의 줄에 '철회'가 있으면 None이다."""
     head = re.compile(rf"-\s+\S+\s+\S+\s+{re.escape(who)}\s+승인\({re.escape(what)}\)")
-    return any(head.match(line) and also in line and "철회" not in line for line in (decisions or "").splitlines())
+    later = re.compile(rf"-\s+\S+\s+\S+\s+{re.escape(who)}\s")
+    found = None
+    for line in (decisions or "").splitlines():
+        if "철회" in line and later.match(line):
+            found = None
+        elif head.match(line) and all(re.search(a, line) for a in also):
+            found = line
+    return found
+
+
+def quote(line):
+    """승인 줄에서 사용자의 말과 적은 때를 그대로 꺼낸다. → 'YYYY-MM-DD HH:MM의 원문: "…"' | None."""
+    said = re.search(r'원문:\s*(".*")', line or "")
+    when = re.match(r"-\s+(\S+\s+\S+)", line or "")
+    return f"원문: {said[1]}(decisions.md {when[1]})" if said and when else None
 
 
 def judge(args, home, pr):
@@ -109,32 +132,39 @@ def judge(args, home, pr):
 
     head = inbox.read_brief(inbox.read(folder / "brief.md") or "")
     project = head.get("project", "")
-    listed = inbox.read(home / "projects.md")
+    listed = inbox.read(home / "projects.md", inbox.CUT)
     rule = inbox.read_auto(listed, []).get(project) or {}
-    row = inbox.read_projects(listed).get(project) or {}
+    row = inbox.read_projects(listed).get(project)
     decisions = inbox.read(home / "decisions.md")
     need = args.action if args.basis == "rule" else "words"
-    on = need in rule.get("allow", ())
+    on = bool(rule.get("spend")) if need == "spend" else need in rule.get("allow", ())
     written = on and inbox.rule_written(decisions, rule["since"], project, need)
     add(on and written, "켜짐",
         f"{project or '?'}의 묻지 않고 하는 것에 {need}이(가) 없다" if not on else
-        f"{need}, 켠 날 {rule['since']}" + ("" if written else f"에 {project}의 {need} 규칙을 적은 줄이 decisions.md에 없다"))
-    who, mine = f"{project}/{args.task}", f"{project}/{args.task} 승인"
+        f"{need}, 켠 날 {rule['since']}" + ("" if written else f"에 {project}의 {need} 규칙을 켠 줄이 decisions.md에 없거나 그 뒤에 껐다"))
+    add(row, "프로젝트", "프로젝트 표에 이 프로젝트의 줄(기준 브랜치, 밖으로 나가는 명령)이 " + ("있다" if row else "없거나 읽지 못했다"))
+    row = row or {}
+    url = str(pr.get("url") or "")
+    v = {"project": project, "since": rule.get("since", ""), "target": "", "test": "", "rollback": "", "by": f"규칙: {rule.get('since', '')}",
+         "url": url if re.fullmatch(PR_URL, url) else "<PR URL>", "spend": rule.get("spend", ""), "base": ""}
+    who = f"{project}/{args.task}"
     if args.basis == "words":
-        said = noted(decisions, who, "words")
-        add(said, "알아서 해", f"decisions.md에 `{mine}(words)` 줄이 " + ("있다" if said else "없다(없거나 철회됐다)"))
+        line = noted(decisions, who, "words")
+        add(quote(line), "알아서 해", f"decisions.md에 `{who} 승인(words)` 줄이 " + ("있다" if quote(line) else "없다(없거나, 원문이 없거나, 철회됐다)"))
+        v["by"] = quote(line) or ""
     if args.basis == "yes":
-        asked = bool(re.fullmatch(SHA, args.approved or "")) and noted(decisions, who, args.action, args.approved[:7])
-        add(asked, "지난 승인", f"decisions.md에 `{mine}({args.action})`와 커밋 {(args.approved or '?')[:7]}이(가) 함께 적힌 줄이 "
-            + ("있다" if asked else "없다(없거나 철회됐다)"))
+        number = url.rsplit("/", 1)[-1] if v["url"] == url else ""
+        which = [] if args.still_on else [rf"(#|/pull/){number}(?!\d)"] if number else ["$^"]   # 물은 PR이 지금 이 PR이어야 한다
+        line = noted(decisions, who, args.action, re.escape(args.approved[:7]), *which) if re.fullmatch(SHA, args.approved or "") else None
+        add(quote(line), "지난 승인", f"decisions.md에 `{who} 승인({args.action})`이(가) 이 PR, 커밋 {(args.approved or '?')[:7]}과(와) 함께 적힌 줄이 "
+            + ("있다" if quote(line) else "없다(없거나, 원문이 없거나, 철회됐다)"))
+        v["by"] = (quote(line) or "").replace("(decisions.md ", "(다시 씀, decisions.md ")
     stuck = inbox.rollback_failed(home, project)
     add(not stuck, "멈춤 없음", f"작업 {inbox.short(', '.join(stuck), 80)}의 롤백 실패가 풀리지 않았다. 사용자가 답할 때까지 묻지 않고 하지 않는다"
         if stuck else "이 프로젝트에 풀리지 않은 롤백 실패가 없다")
-    url = str(pr.get("url") or "")
-    v = {"project": project, "since": rule.get("since", ""), "target": "", "test": "", "rollback": "",
-         "url": url if re.fullmatch(PR_URL, url) else "<PR URL>"}
     if args.action == "push":
         add(head.get("kind") == "ship", "ship 작업", f"kind {head.get('kind') or '?'}. push와 PR은 ship 작업자만 한다")
+    if args.action in ("push", "spend") or args.still_on:
         return out, v
 
     body = inbox.read(folder / "result.md")
@@ -145,16 +175,20 @@ def judge(args, home, pr):
         "result.md가 done이 아니거나 비서실장이 확인(checked)하지 않았다")
     theirs = v["url"] == url and url in re.findall(PR_URL, result.get("PR", ""))
     add(theirs, "이 작업의 PR", f"{url} 이(가) 확인한 result.md의 PR이다" if theirs else "PR 주소가 없거나 확인한 result.md의 PR과 다르다")
+    repo = rule.get("repo", "").rstrip("/")
+    inside = bool(re.fullmatch(REPO_URL, repo)) and url.lower().startswith(repo.lower() + "/pull/")
+    add(inside, "저장소", f"PR이 표에 적힌 저장소 {repo} 의 것이다" if inside else f"PR이 표의 저장소({repo or '비어 있음'}) 것이 아니다")
 
     pr_head, files = str(pr.get("headRefOid") or ""), pr.get("files")
-    v["target"] = pr_head if args.action == "merge" else args.commit or ""
+    merged = pr.get("mergeCommit") if isinstance(pr.get("mergeCommit"), dict) else {}
     if args.action == "merge":
+        v["target"] = pr_head
         open_ = (pr.get("state") == "OPEN" and pr.get("isDraft") is False and pr.get("mergeable") == "MERGEABLE"
-                 and pr.get("mergeStateStatus") in MERGE_READY and re.fullmatch(SHA, pr_head))
+                 and pr.get("mergeStateStatus") in MERGE_READY and re.fullmatch(r"[0-9a-f]{40}", pr_head))
         add(open_, "PR", f"state {pr.get('state')}, draft {pr.get('isDraft')}, mergeable {pr.get('mergeable')}, mergeStateStatus {pr.get('mergeStateStatus')}")
-        base = row.get("기준 브랜치", "")
-        add(base and pr.get("baseRefName") == base, "기준 브랜치",
-            f"PR이 향하는 곳 {pr.get('baseRefName') or '?'}, projects.md의 기준 브랜치 {base or '?(프로젝트 표에 없다)'}")
+        v["base"] = row.get("기준 브랜치", "")
+        add(v["base"] and pr.get("baseRefName") == v["base"], "기준 브랜치",
+            f"PR이 향하는 곳 {pr.get('baseRefName') or '?'}, projects.md의 기준 브랜치 {v['base'] or '?'}")
         green, detail = checks_green(pr.get("statusCheckRollup"))
         add(green, "CI", detail)
         ok, detail = same_change(args, head, pr, args.reviewed)
@@ -167,11 +201,12 @@ def judge(args, home, pr):
             ok, detail = same_change(args, head, pr, args.approved)
             add(ok, "같은 대상", "승인받은 커밋: " + detail)
     else:
-        merged = pr.get("mergeCommit") if isinstance(pr.get("mergeCommit"), dict) else {}
-        ok = pr.get("state") == "MERGED" and same(str(merged.get("oid") or ""), v["target"])
-        add(ok, "머지된 커밋", f"PR state {pr.get('state')}, 머지 커밋 {str(merged.get('oid') or '?')[:7]}, 배포할 커밋 {v['target'][:7] or '?'}")
+        oid = str(merged.get("oid") or "")
+        ok = pr.get("state") == "MERGED" and bool(re.fullmatch(r"[0-9a-f]{40}", oid)) and same(oid, args.commit or "")
+        v["target"] = oid if ok else ""
+        add(ok, "머지된 커밋", f"PR state {pr.get('state')}, 머지 커밋 {oid[:7] or '?'}, 배포할 커밋 {(args.commit or '?')[:7]}")
         if args.basis == "yes":
-            add(same(args.approved or "", v["target"]), "같은 대상", f"승인받은 커밋 {(args.approved or '?')[:7]}, 배포할 커밋 {v['target'][:7] or '?'}")
+            add(same(args.approved or "", oid), "같은 대상", f"승인받은 커밋 {(args.approved or '?')[:7]}, 배포할 커밋 {oid[:7] or '?'}")
 
     paths = [f.get("path") if isinstance(f, dict) else None for f in files] if isinstance(files, list) else []
     whole = bool(paths) and len(paths) == pr.get("changedFiles") and all(isinstance(p, str) and p for p in paths)
@@ -190,18 +225,22 @@ def judge(args, home, pr):
     if not v["test"]:
         detail = "projects.md의 배포 뒤 시험도, 작업자 result의 AFTER도 비어 있다"
     elif not row:
-        detail = "프로젝트 표에 이 프로젝트가 없어 시험에 밖으로 나가는 명령이 섞였는지 볼 수 없다"
+        detail = "프로젝트 표를 읽지 못해 시험에 밖으로 나가는 명령이 섞였는지 볼 수 없다"
     elif sends:
         detail = "시험에 밖으로 나가는 명령이 들어 있다: " + ", ".join(inbox.short(c, 40) for c in sends[:3])
     else:
         detail = ("projects.md: " if rule.get("test") else "작업자의 AFTER(비서실장이 읽고 옮긴다): ") + inbox.short(v["test"], 120)
     add(v["test"] and row and not sends, "배포 뒤 시험", detail)
     if args.action == "merge":  # 머지를 되돌리는 길은 그 PR에 맞춰 여기서 정한다. 되돌리는 PR의 head도 고정한다
+        v["command"] = f"gh pr merge {v['url']} --match-head-commit {v['target']} <프로젝트의 머지 방식 옵션>"
         v["rollback"] = (f"gh pr revert {v['url']} 로 되돌리는 PR을 만든다. 그 PR의 head 커밋을 읽어 "
                          "gh pr merge <되돌리는 PR URL> --match-head-commit <그 head> <프로젝트의 머지 방식 옵션> 으로 한 번 머지한다")
-    else:
-        v["rollback"] = rule.get("rollback", "").strip()
-        add(v["rollback"], "되돌리기", inbox.short(v["rollback"], 120) if v["rollback"] else "projects.md의 되돌리기(배포를 이전 판으로 돌리는 명령)가 비어 있다")
+    else:  # 배포와 되돌리기는 같은 명령에 커밋만 바꿔 넣는다. 무엇을 내보내고 무엇으로 돌아가는지 커밋으로 고정한다
+        deploy, back = rule.get("deploy", "").strip(), args.previous or ""
+        add(COMMIT in deploy, "배포 명령", inbox.short(deploy, 120) if COMMIT in deploy else f"projects.md의 배포 명령이 비었거나 `{COMMIT}` 자리가 없다")
+        far = bool(re.fullmatch(SHA, back)) and bool(v["target"]) and not same(back, v["target"])
+        add(far, "이전 판", f"지금 나가 있는 커밋 {back[:7]}(으)로 되돌린다" if far else "--previous(지금 나가 있는 커밋)가 없거나 배포할 커밋과 같다")
+        v["command"], v["rollback"] = deploy.replace(COMMIT, v["target"]), deploy.replace(COMMIT, back)
     return out, v
 
 
@@ -212,7 +251,7 @@ def under(label, text):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="머지·배포·push를 묻지 않고 해도 되는지 조건을 확인한다.")
+    parser = argparse.ArgumentParser(description="머지·배포·push·돈 쓰기를 묻지 않고 해도 되는지 조건을 확인한다.")
     parser.add_argument("--task", required=True, help="작업 id")
     parser.add_argument("--action", required=True, choices=ACTIONS)
     parser.add_argument("--basis", default="rule", choices=["rule", "words", "yes"], help="무엇을 근거로 묻지 않나")
@@ -221,15 +260,19 @@ def main(argv=None):
     parser.add_argument("--review", help="(merge) 리뷰 판정 원문 파일")
     parser.add_argument("--blocking", type=int, help="(merge) 남은 막는 지적 수")
     parser.add_argument("--commit", help="(deploy) 배포할 커밋")
+    parser.add_argument("--previous", help="(deploy) 지금 나가 있는 커밋. 시험이 실패하면 돌아갈 곳")
     parser.add_argument("--approved", help="(--basis yes) 사용자가 승인한 커밋")
     parser.add_argument("--irreversible", choices=["yes", "no"], help="되돌릴 수 없는 변경이 있나")
     parser.add_argument("--repo", help="커밋을 비교할 저장소. 기본은 brief의 workspace")
+    parser.add_argument("--still-on", action="store_true", help="실행 직전 확인. 아직 켜져 있는지만 본다")
     parser.add_argument("--home", default=os.environ.get("CHIEF_OF_STAFF_HOME") or "~/.chief-of-staff", help="상태 폴더")
     parser.add_argument("--now", help="시험용 현재 시각(ISO 8601)")
     args = parser.parse_args(argv)
-    if args.action == "push" and args.basis == "yes":
+    if args.basis == "yes" and args.action not in ("merge", "deploy"):
         parser.error("--basis yes는 merge와 deploy에만 쓴다")
-    if args.action != "push" and not args.pr:
+    if args.basis != "rule" and args.action == "spend":
+        parser.error("돈·크레딧은 표의 써도 되는 것으로만 연다(--basis rule)")
+    if args.action in ("merge", "deploy") and not args.pr and not args.still_on:
         parser.error("merge와 deploy에는 --pr이 있어야 한다")
 
     home = Path(args.home).expanduser()
@@ -237,7 +280,7 @@ def main(argv=None):
         print(f"gate.py: 작업 {inbox.short(args.task, 60)}의 brief.md가 없음: {home}", file=sys.stderr)
         return 2
     pr = {}
-    if args.action != "push":
+    if args.action in ("merge", "deploy") and not args.still_on:
         try:
             pr = json.loads(sys.stdin.read() if args.pr == "-" else Path(args.pr).read_text("utf-8"))
             if not isinstance(pr, dict):
@@ -248,32 +291,42 @@ def main(argv=None):
 
     found, v = judge(args, home, pr)
     missed = [name for ok, name, _ in found if not ok]
-    print(f"묻지 않고 진행: {'아니오' if missed else '예'} · {args.action} · 근거 {args.basis} · 작업 {args.task} · 프로젝트 {v['project'] or '?'}")
+    title = "아직 켜져 있나(실행 직전 확인)" if args.still_on else "묻지 않고 진행"
+    print(f"{title}: {'아니오' if missed else '예'} · {args.action} · 근거 {args.basis} · 작업 {args.task} · 프로젝트 {v['project'] or '?'}")
     print("조건:")
     for ok, name, detail in found:
         print(f"  [{'예' if ok else '아니오'}] {name}: {detail}")
     if missed:
-        print(f"안 맞은 조건 {len(missed)}개({', '.join(missed)}). 고치게 하거나 사용자에게 묻는다. 묻지 않고 실행하지 않는다")
+        print(f"안 맞은 조건 {len(missed)}개({', '.join(missed)}). " + ("실행하지 않고 needs-decision으로 끝낸다" if args.still_on else
+              "고치게 하거나 사용자에게 묻는다. 묻지 않고 실행하지 않는다"))
         return 1
+    if args.still_on:
+        print("brief에 적힌 줄대로 한다. 대상이 적힌 것과 같은지는 따로 다시 본다")
+        return 0
     when = (datetime.datetime.fromisoformat(args.now) if args.now else datetime.datetime.now()).strftime("%Y-%m-%d %H:%M")
     names = ", ".join(name for _, name, _ in found)
-    # 사용자의 말은 스크립트가 옮기지 않는다. 원문 자리는 비서실장이 decisions.md의 그 줄에서 그대로 옮긴다
-    by = {"rule": f"규칙: {v['since']}", "words": '원문: "<알아서 하라는 말 전체>"', "yes": '원문: "<지난 답 전체>"(다시 씀)'}[args.basis]
+    again = shlex.join(["python3", "-I", str(Path(__file__).resolve()), "--home", str(home.resolve()), "--task", args.task,
+                        "--action", args.action, "--basis", args.basis, *(["--approved", args.approved] if args.basis == "yes" else []), "--still-on"])
     kind = "승인 다시 씀" if args.basis == "yes" else "자동"
     if args.action == "push":
-        print("brief의 지시에 적을 줄(작업자는 push 직전마다 이 판정을 다시 돌려 예일 때만 한다. 끄면 지운다):")
-        print(f"- push와 PR: 묻지 않고 한다({by}, {when}). 강제 push는 하지 않는다")
+        print("brief의 지시에 적을 줄:")
+        print(f"- push와 PR: 묻지 않고 한다({v['by']}, {when}). 강제 push는 하지 않는다. push할 때마다 직전에 돌려 `예`일 때만 한다: {again}")
         what = "이 작업의 브랜치와 PR"
+    elif args.action == "spend":
+        print("brief의 지시에 적을 줄:")
+        print(f"- 돈·크레딧: 묻지 않고 쓴다({v['by']}, {when}). 써도 되는 것: {v['spend']}. 여기 적힌 일에만, 적힌 한도 안에서만 쓴다. "
+              f"쓸 때마다 직전에 돌려 `예`일 때만 쓴다: {again}")
+        what = f"써도 되는 것: {v['spend']}"
     else:
-        command = (f"gh pr merge {v['url']} --match-head-commit {v['target']} <프로젝트의 머지 방식 옵션>" if args.action == "merge"
-                   else "<projects.md에 적힌 그 프로젝트의 배포 명령>")
-        what = f"{v['url']} head {v['target']}" if args.action == "merge" else f"커밋 {v['target']}({v['url']})"
-        print("brief의 승인받은 행동에 적을 줄(들여 쓴 두 줄까지 그대로):")
-        print(f"- {when} {by} | 행동: {args.action} | 대상: {what} | 명령: {command} | 결과: 아직")
+        what = (f"{v['url']} head {v['target']} 기준 브랜치 {v['base']}" if args.action == "merge"
+                else f"커밋 {v['target']}({v['url']}), 지금 나가 있는 커밋 {args.previous}")
+        print("brief의 승인받은 행동에 적을 줄(들여 쓴 세 줄까지 그대로):")
+        print(f"- {when} {v['by']} | 행동: {args.action} | 대상: {what} | 명령: {v['command']} | 결과: 아직")
         print(under("시험", v["test"]))
         print(under("되돌리기", v["rollback"]))
+        print(under("직전 확인", again))
     print("decisions.md에 적을 줄:")
-    print(f"- {when} {v['project']}/{args.task} {kind}({args.action}) | {by} | 대상: {what} | 조건: gate.py 모두 예({names}) | 사용: 아직")
+    print(f"- {when} {v['project']}/{args.task} {kind}({args.action}) | {v['by']} | 대상: {what} | 조건: gate.py 모두 예({names}) | 사용: 아직")
     return 0
 
 
