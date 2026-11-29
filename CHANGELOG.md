@@ -2,6 +2,8 @@
 
 ## 미정 — chief-of-staff 0.3
 
+- `chief-of-staff` — EVIDENCE의 `명령 → 종료 코드(또는 통과 수)`만 영수증으로 인정한다. 없는 done은 `근거 없음`이며 지문만 채워도 풀리지 않고 chief의 직접 검사 영수증이 필요하다. high ship은 다른 공급자의 별도 리뷰 작업을 항상 제안하며, 다른 쪽 한도에 닿으면 같은 공급자의 다른 모델로 볼지 묻는다. `assets/lessons.md`는 같은 실수 두 번 뒤 한 줄씩 기록하는 틀이며 보고판은 20줄 초과를 경고한다. 빈 HOME 회귀 테스트를 더하고 옛 라우팅 eval 기준을 맞췄다(eval 미실행).
+
 - `chief-of-staff` — 결과가 있고 `checked`·`closed`까지 끝난 작업의 세션을 정리 후보 목록으로 보고한다. 사용자가 직접 쓰는 세션·결과가 없는 작업은 제외하고, 닫기는 매번 묻는다. worktree·브랜치 정리는 각각 따로 묻는다. 문서 규칙만 더했으며 자동 정리는 하지 않는다.
 
 - `chief-of-staff` — 상태 줄이 남긴 `usage-statusline.json`의 원본 `rate_limits`를 읽는다. `--statusline-file`·`CHIEF_OF_STAFF_USAGE_FILE`로 경로를 바꾸며 사용량 캐시와 창마다 받은 시각을 비교한다. 60분 넘은 로컬 값은 버리고 까닭을 낸다. `--refresh`는 두 로컬 출처가 모두 문턱보다 오래됐을 때만 Claude를 부른다. `--line`에 출처·나이, Fable에는 별도 출처·나이를 보인다. 상태 줄에 넣을 표준 Node 모듈 예시(원자적 저장·30초 간격·오류 격리)와 가짜 HOME·CLI 테스트를 더했다. 사용자 설정은 자동 수정하지 않는다.

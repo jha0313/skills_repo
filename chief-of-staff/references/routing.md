@@ -33,6 +33,8 @@ high에서 Claude 주간이 보통·남음이고 Fable 주간이 **남음**으�
 
 `--other-eyes` 리뷰는 만든 공급자와 다른 공급자로만 간다. 기본 작성자는 Claude이며 Codex high를 쓴다. `--built-by codex`면 Claude가 리뷰한다. 다른 공급자를 쓸 수 없으면 띄우지 않는다. 리뷰도 작업자가 한다.
 
+`--kind ship --level high`는 `--other-eyes` 없이도 별도 scout 리뷰 작업(id 제안: `<id>-review`)을 항상 출력한다. 만든 공급자를 `--built-by`로 삼아 다른 공급자의 모델·effort를 제안한다. chief는 리뷰 brief도 함께 만들고 구현 결과를 받은 뒤 사용량을 다시 읽어 띄운다. 다른 공급자의 주간 한도가 바닥이면 그 사실과 같은 공급자의 다른 모델로 볼지 묻는 길을 한 줄에 낸다. 자동으로 같은 공급자에 보내지 않는다. Claude 대안은 기존 `--not-model`, Codex 대안은 `routing.json`의 서로 다른 구현·리뷰 모델을 쓰기로 결정한 뒤 별도 scout로 배정한다.
+
 `<상태>/routing.json` 예시(모델 id는 설치한 환경에 맞춰 넣는다):
 
 ```json

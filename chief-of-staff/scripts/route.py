@@ -218,17 +218,23 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
         reset = reset_advice(level, urgent, state, pools, provider, role, have)
         if reset == "fable" and not_model == "fable":  # 쓰지 않을 모델의 한도를 채울 까닭이 없다
             reset = None
-        return {"provider": provider, "model": model, "effort": effort, "role": role, "why": why,
+        result = {"provider": provider, "model": model, "effort": effort, "role": role, "why": why,
                 "state": state, "detail": detail, "candidates": candidates, "spawn": spawn, "spawn_why": spawn_why,
                 "how": "subagent" if provider == "claude" and claude_cli is False else None,
                 # 메모리 때문에 못 띄울 때는 리셋해도 소용없다. 다시 잰 뒤에 판단한다
                 "reset": reset if ask_reset and not (mem is not None and mem < MEM_MIN_FREE) else None}
+        if kind == "ship" and level == "high" and provider and not other_eyes:
+            result["review"] = decide("scout", "high", usage, other_eyes=True, without=without,
+                                      elapsed_h=elapsed_h, config=config, built_by=provider)
+        return result
 
     if other_eyes:
         target = "codex" if built_by == "claude" else "claude"
         if not usable[target]:
+            alternative = ("--other-eyes 대신 --not-model <만든 모델>로 다시 돌린다" if built_by == "claude" else
+                           "routing.json의 codex_review_model을 구현 모델과 다르게 정해 별도 scout로 배정한다")
             why.append(f"다른 눈이 필요하지만 {no(target)}. 같은 공급자로 보내면 독립 리뷰가 아니다. "
-                       "다른 모델로 볼지 사용자에게 묻고, 그러기로 하면 --other-eyes 대신 --not-model <만든 모델>로 다시 돌린다")
+                       f"다른 모델로 볼지 사용자에게 묻고, 그러기로 하면 {alternative}")
             return out(None, ask_reset=False)
         why.append(f"{built_by}가 만든 것을 다른 공급자인 {target}로 보낸다")
         provider, role = target, "review"
@@ -302,6 +308,19 @@ def render(result, args, preview):
             lines.append("띄우는 방식: 호스트의 Claude subagent만. Claude CLI가 없어 herdr 세션으로는 못 띄운다. "
                          "호스트가 Claude가 아니면 --without claude로 다시 돌린다")
     lines.append("이유: " + " → ".join(result["why"]))
+    if result.get("review"):
+        review = result["review"]
+        builder = result["provider"]
+        target = "codex" if builder == "claude" else "claude"
+        candidate = review["candidates"][target]
+        model = candidate["model"] or "설정의 기본 모델"
+        line = (f"리뷰 작업을 함께 만든다: {review['task']} · scout --level high --other-eyes --built-by {builder}"
+                f" · brief의 model: {target} {model} {candidate['effort']}")
+        if review["provider"] is None:
+            line += " · " + " → ".join(review["why"]) + " · 대신 같은 공급자의 다른 모델로 볼지 사용자에게 묻는다"
+        else:
+            line += " · 구현 결과를 받은 뒤 사용량을 다시 읽고 별도 scout로 띄운다"
+        lines.append(line)
     lines.append("한도: " + " · ".join(f"{NAME[k]} {WORD[result['state'][k]]}" for k in NAME))
     yes = {True: "예. ", False: "아니오. ", None: ""}[result["spawn"]]
     lines.append(f"띄워도 되나: {yes}{result['spawn_why']}")
@@ -435,6 +454,8 @@ def main(argv=None):
         warnings.append("사용량을 읽지 못함: " + (warning or " · ".join(unknown)) +
                         f". 고치는 명령: {fix} --refresh 0 > <상태>/usage.json; route.py에 --usage <상태>/usage.json을 준다")
     result.update(warnings=warnings, usage_source=source)
+    if result.get("review"):
+        result["review"]["task"] = f"{args.task}-review" if args.task else "<id>-review"
     if result["provider"] == "codex":
         blocked = codex_can_write(str(home / "tasks" / (args.task or "")), None if args.kind == "scout" else args.workspace)
         if not blocked and args.task and args.kind != "scout" and not args.workspace:

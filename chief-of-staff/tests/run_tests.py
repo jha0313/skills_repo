@@ -210,11 +210,48 @@ class BrokenResults(Base):
         self.assertIn("EVIDENCE가 비어 있음", self.section("내 차례"))
 
     def test_crlf_bom_fence_and_multiline_evidence_are_fine(self):
-        self.task("ok", "\ufeffRESULT: Done\r\nSUMMARY: 됨\r\nEVIDENCE:\r\n```\r\n- make test\r\n```\r\n".encode())
+        self.task("ok", "\ufeffRESULT: Done\r\nSUMMARY: 됨\r\nEVIDENCE:\r\n```\r\n- make test → 종료 코드 0\r\n```\r\n".encode())
         self.assertEqual(self.order("읽을 것"), ["ok"])
 
 
 class Verification(Base):
+    def test_receipt_requires_a_command_arrow_and_numeric_result(self):
+        for n, evidence in enumerate(("make test → 종료 코드 0", "make test → exit code: 0",
+                                      "make test → 12 passed", "make test → 통과 12개",
+                                      "make test → 종료 코드 1")):
+            self.task(f"receipt-{n}", f"RESULT: done\nEVIDENCE: {evidence}\n")
+        self.assertEqual(len(self.order("읽을 것")), 5)
+        self.assertNotIn("근거 없음", self.board())
+
+    def test_claims_and_receipts_outside_evidence_do_not_count(self):
+        for n, evidence in enumerate(("통과했다", "make test 통과했다", "12 passed", "make test → 통과했다",
+                                      "make test → 종료 코드 없음", "make test → 12 passed일 것",
+                                      "→ 종료 코드 0", "<!-- make test → 종료 코드 0 -->",
+                                      "  → 종료 코드 0", "`` → 종료 코드 0")):
+            self.task(f"claim-{n}", f"RESULT: done\nSUMMARY: make test → 종료 코드 0\nEVIDENCE: {evidence}\n")
+        self.assertEqual(len(self.order("내 차례")), 10)
+        self.assertNotIn("확인됨", self.board())
+        self.assertIn("근거 없음", self.board())
+
+    def test_missing_receipt_needs_fresh_direct_check_with_its_own_receipt(self):
+        result = "RESULT: done\nSUMMARY: 끝냈다\nEVIDENCE: 통과했다\n"
+        mark = hashlib.sha256(result.encode()).hexdigest()[:8]
+        for n, checked in enumerate((mark, f"{mark} 로그 확인", f"{mark} 직접 확인: 통과했다",
+                                      "00000000 직접 확인: make test → 종료 코드 0")):
+            self.task(f"bad-{n}", result, checked=checked)
+        self.task("verified", result, checked=f"{mark} 직접 확인: make test → 종료 코드 0")
+        self.assertEqual(self.order("읽을 것"), ["verified"])
+        self.assertEqual(len(self.order("내 차례")), 4)
+        self.assertIn("확인됨: 끝냈다", self.section("읽을 것"))
+
+    def test_closed_or_asked_done_keeps_the_missing_receipt_flag(self):
+        result = "RESULT: done\nEVIDENCE: 통과했다\n"
+        mark = hashlib.sha256(result.encode()).hexdigest()[:8]
+        self.task("closed", result, checked=f"{mark} 로그 확인", closed="2026-01-17 받아들임")
+        self.task("asked", result, checked=f"{mark} 로그 확인", ask="머지할까?")
+        self.assertIn("근거 없음", self.section("끝남"))
+        self.assertIn("근거 없음", self.section("내 차례"))
+
     def test_unchecked_done_is_labelled_as_claim(self):
         self.task("t", DONE)
         mark = hashlib.sha256(DONE.encode()).hexdigest()[:8]
@@ -247,6 +284,20 @@ class Verification(Base):
         (folder / "result-1.md").write_text("RESULT: needs-decision\nDECISION: 옛 질문\n", "utf-8")
         self.assertEqual(self.order("작업 중"), ["t"])
         self.assertNotIn("옛 질문", self.board())
+
+
+class Lessons(Base):
+    def test_missing_file_is_quiet(self):
+        self.assertNotIn("배운 것", self.board())
+
+    def test_twenty_entries_are_quiet_and_twenty_one_warns(self):
+        path = self.home / "lessons.md"
+        template = (SKILL / "assets/lessons.md").read_text("utf-8")
+        entries = [f"- 추측하지 말고 로그를 본다 ({n}, 2026-01-18)" for n in range(21)]
+        path.write_text(template + "\n" + "\n".join(entries[:20]) + "\n", "utf-8")
+        self.assertNotIn("배운 것", self.board())
+        path.write_text(template + "\n# 추가\n\n" + "\n\n".join(entries) + "\n", "utf-8")
+        self.assertEqual(self.section("경고").count("배운 것 21줄 — 합치세요"), 1)
 
 
 class Folders(Base):
@@ -963,6 +1014,47 @@ class RouteCli(Base):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
         self.assertIn("--other-eyes는 scout와 run에만", proc.stderr)
+
+    def test_high_ship_always_proposes_a_separate_other_provider_review(self):
+        (self.home / "routing.json").write_text('{"codex_review_model": "review-x"}', "utf-8")
+        for claude, codex, builder, reviewer in ((SPARE, OK, "claude", "codex"),
+                                                 (OK, SPARE, "codex", "claude")):
+            args = ("--kind", "ship", "--level", "high", "--task", "fix")
+            values = {"claude": claude, "codex": codex, "mem_free_pct": 60}
+            out = self.run_route(*args, usage_=values).stdout
+            self.assertIn("리뷰 작업을 함께 만든다: fix-review", out)
+            self.assertIn(f"--other-eyes --built-by {builder}", out)
+            self.assertIn(f"brief의 model: {reviewer} ", out)
+            data = json.loads(self.run_route(*args, "--json", usage_=values).stdout)
+            self.assertEqual((data["provider"], data["review"]["provider"], data["review"]["effort"]),
+                             (builder, reviewer, "high"))
+            self.assertEqual(data["review"]["task"], "fix-review")
+            if reviewer == "codex":
+                self.assertEqual(data["review"]["model"], "review-x")
+
+    def test_unavailable_other_provider_is_explicit_and_never_auto_falls_back(self):
+        for claude, codex, reviewer in ((SPARE, OUT, "codex"), (OUT, SPARE, "claude")):
+            args = ("--kind", "ship", "--level", "high")
+            values = {"claude": claude, "codex": codex}
+            out = self.run_route(*args, usage_=values).stdout
+            line = next(s for s in out.splitlines() if s.startswith("리뷰 작업을 함께 만든다:"))
+            self.assertIn("한도에 닿았다", line)
+            self.assertIn("같은 공급자의 다른 모델", line)
+            data = json.loads(self.run_route(*args, "--json", usage_=values).stdout)
+            self.assertIsNone(data["review"]["provider"])
+            self.assertIsNone(data["review"]["reset"])
+            self.assertEqual(data["review"]["state"][reviewer], "out")
+            if reviewer == "claude":
+                self.assertIn("codex_review_model", line)
+                self.assertNotIn("--not-model", line)
+
+    def test_review_is_only_automatic_for_high_ship(self):
+        for kind, level in (("ship", "mid"), ("ship", "low"), ("scout", "high"), ("run", "high")):
+            data = json.loads(self.run_route("--kind", kind, "--level", level, "--json").stdout)
+            self.assertIsNone(data.get("review"))
+        data = json.loads(self.run_route("--kind", "ship", "--level", "high", "--json",
+                                        usage_={"claude": OUT, "codex": OUT}).stdout)
+        self.assertIsNone(data.get("review"))
 
     def test_old_snapshot_is_refused(self):
         """astra 리뷰: 오래전에 읽은 사용량과 메모리로 띄워도 된다고 하던 일."""

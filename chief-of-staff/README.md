@@ -80,7 +80,9 @@ python3 -I chief-of-staff/scripts/inbox.py          # 읽기 전용, 네트워�
 python3 -I chief-of-staff/tests/run_tests.py        # 임시 폴더만 쓴다
 ```
 
-정렬은 사람 차례(`needs-human`, `needs-decision`, 답을 기다리는 물음) → 7일 안의 마감(지난 것 먼저) → 막힌 것(`blocked`, `failed`, 읽을 수 없는 결과) → `focus.md` 우선순위다. `done`이어도 비서실장이 확인하기 전에는 "확인 전(작업자의 말)"으로 나온다. 확인한 뒤 `result.md`가 바뀌면 지문이 달라져 다시 확인하라고 나온다.
+정렬은 사람 차례(`needs-human`, `needs-decision`, 답을 기다리는 물음) → 7일 안의 마감(지난 것 먼저) → 막힌 것(`blocked`, `failed`, 읽을 수 없는 결과) → `focus.md` 우선순위다. `done`이어도 비서실장이 확인하기 전에는 "확인 전(작업자의 말)"으로 나온다. 영수증(`명령 → 종료 코드 N` 또는 수치 통과 수)이 없는 done은 `근거 없음`으로 올린다. 지문만 적어서는 풀리지 않으며 chief가 직접 검사한 `checked: <지문> 직접 확인: <명령> → 종료 코드 0`이 필요하다. 확인한 뒤 `result.md`가 바뀌면 지문이 달라져 다시 확인하라고 나온다.
+
+`assets/lessons.md`를 상태 폴더의 `lessons.md`로 복사해 세션 시작에 읽는다. 같은 실수가 두 번 난 뒤에만 날짜와 대안을 한 줄씩 적고, 20줄을 넘으면 보고판이 합치라고 경고한다. 파일이 없으면 경고하지 않는다.
 
 ## 어느 모델로 보내나
 
@@ -89,7 +91,7 @@ python3 -I chief-of-staff/scripts/usage.py --herdr-agent <Claude 세션> \
   | python3 -I chief-of-staff/scripts/route.py --kind ship --level mid --usage -    # 둘 다 읽기만 한다
 ```
 
-`usage.py`가 Claude 주간·Fable 주간·Codex 주간 사용량과 빈 메모리를 읽고, `route.py`가 작업 종류와 난이도(`high`·`mid`·`low`)에 맞춰 공급자·모델·effort와 그 까닭을 낸다. 모든 난이도에 Claude와 GPT 후보가 있고, 어려운 일도 주간 여유가 더 남는 공급자로 보낸다. Claude는 high·mid에 opus, low에 sonnet이 기본이며 Fable이 남으면 high에 쓴다. GPT 모델은 상태 폴더의 `routing.json`에서 정한다. 같은 상태끼리도 초기화 예상 잔량과 현재 잔량을 비교한다. `--usage`를 생략하면 로컬 사용량을 자동 읽고, 못 읽으면 첫 줄에 복구 명령을 보이며 가벼운 후보를 고른다. 독립 리뷰는 만든 공급자와 다른 곳으로 간다. 빈 메모리가 30% 아래면 새 작업자를 띄우지 않는다. 리셋권은 묻기만 하고 쓰는 것은 사용자다. 기준과 Codex 작업자, 도는 작업자를 옮기는 조건은 [routing.md](references/routing.md)에 있다.
+`usage.py`가 Claude 주간·Fable 주간·Codex 주간 사용량과 빈 메모리를 읽고, `route.py`가 작업 종류와 난이도(`high`·`mid`·`low`)에 맞춰 공급자·모델·effort와 그 까닭을 낸다. 모든 난이도에 Claude와 GPT 후보가 있고, 어려운 일도 주간 여유가 더 남는 공급자로 보낸다. Claude는 high·mid에 opus, low에 sonnet이 기본이며 Fable이 남으면 high에 쓴다. GPT 모델은 상태 폴더의 `routing.json`에서 정한다. 같은 상태끼리도 초기화 예상 잔량과 현재 잔량을 비교한다. `--usage`를 생략하면 로컬 사용량을 자동 읽고, 못 읽으면 첫 줄에 복구 명령을 보이며 가벼운 후보를 고른다. 독립 리뷰는 만든 공급자와 다른 곳으로 간다. high ship은 `<id>-review` scout 작업을 항상 제안한다. 다른 공급자의 한도가 바닥이면 같은 공급자의 다른 모델로 볼지 묻는 길을 함께 내며, 자동으로 대체하지 않는다. 빈 메모리가 30% 아래면 새 작업자를 띄우지 않는다. 리셋권은 묻기만 하고 쓰는 것은 사용자다. 기준과 Codex 작업자, 도는 작업자를 옮기는 조건은 [routing.md](references/routing.md)에 있다.
 
 ## 못 하는 것
 
