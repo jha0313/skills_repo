@@ -23,8 +23,8 @@ import datetime
 import fcntl
 import json
 import os
+import secrets
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
@@ -43,14 +43,6 @@ def locked(home):
         yield
     finally:
         os.close(held)
-
-
-def parses(command):
-    """셸이 읽을 수 있는 명령인가. 읽히기만 하고 실행되지 않는다."""
-    try:
-        return subprocess.run(["sh", "-n", "-c", command], capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 def load(home):
@@ -101,7 +93,7 @@ def turn_on(args, home, when):
     data["projects"][args.project] = {"since": when, "repo": args.repo, "base": args.base, "method": args.method,
                                       "test": args.test, "said": args.said}
     data["grants"] = {t: g for t, g in data["grants"].items() if g["project"] != args.project}
-    why = inbox.auto_problem(data) or (None if parses(args.test) else "--test를 셸이 읽지 못한다(구문 오류)")
+    why = inbox.auto_problem(data)
     if why:
         print(f"auto.py: 켜지 않음. {why}", file=sys.stderr)
         return 2
@@ -140,7 +132,7 @@ def grant(args, when):
     data = load(home)
     if data is None:
         return 2
-    data["grants"][args.task] = {"project": v["project"], "url": v["url"], "head": v["head"], "at": when}
+    data["grants"][args.task] = {"project": v["project"], "url": v["url"], "head": v["head"], "at": when, "nonce": secrets.token_hex(6)}
     why = inbox.auto_problem(data)
     if why:
         print(f"auto.py: 승인을 적지 않음. {why}", file=sys.stderr)

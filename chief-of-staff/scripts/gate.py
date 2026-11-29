@@ -81,13 +81,16 @@ def checks_green(rollup):
     return passed > 0, f"검사 {len(rollup)}개 가운데 {passed}개 통과, 실패 없음" if passed else "실제로 돈 검사가 없다(모두 건너뜀)"
 
 
-def same_change(args, head, pr):
-    """리뷰한 커밋에서 지금 head로 바뀐 것이 기준 브랜치만 합친 것인가. → (같은가, 설명)."""
+def same_change(args, head, pr, method):
+    """리뷰한 커밋에서 지금 head로 바뀐 것이 기준 브랜치만 합친 것인가. → (같은가, 설명).
+    바뀐 내용이 같아도 squash가 아니면 리뷰하지 않은 커밋이 기록에 그대로 들어가니, 그때는 리뷰한 커밋 그대로여야 한다."""
     pr_head, seen = str(pr.get("headRefOid") or ""), args.reviewed or ""
     if not re.fullmatch(SHA, seen):   # 줄여 적은 해시는 앞부분만 같은 다른 커밋일 수 있다
         return False, "리뷰한 커밋을 40자 전체로 주지 않았다"
     if seen == pr_head:
         return True, f"그 커밋이 지금 head {pr_head[:7]}와 같다"
+    if method != "squash":
+        return False, f"head가 {seen[:7]} → {pr_head[:7] or '?'}로 바뀌었다. 머지 방식이 squash가 아니면 리뷰한 커밋 그대로여야 한다"
     repo, base = args.repo or head.get("workspace", ""), str(pr.get("baseRefOid") or "")
     ids = [None, None]
     if repo and all(re.fullmatch(SHA, c) for c in (base, pr_head)):
@@ -152,7 +155,7 @@ def judge(args, home, pr):
         f"PR이 향하는 곳 {inbox.short(str(pr.get('baseRefName') or '?'), 60)}, 켤 때 적은 기준 브랜치 {v['base'] or '?'}")
     green, detail = checks_green(pr.get("statusCheckRollup"))
     add(green, "CI", detail)
-    ok, detail = same_change(args, head, pr)
+    ok, detail = same_change(args, head, pr, rule.get("method"))
     add(ok, "리뷰한 head", "리뷰한 커밋: " + detail + ("" if ok else ". 다시 리뷰한다"))
     review = Path(args.review) if args.review else None
     seen = bool(review) and review.is_file() and review.stat().st_size > 0

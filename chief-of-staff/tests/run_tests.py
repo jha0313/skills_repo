@@ -541,14 +541,16 @@ class Auto(Base):
 
     def test_all_conditions_yes_gives_the_lines(self):
         out = self.yes(self.grant())
-        mark = gate.stamp(RULE, {"project": "acme-web", "url": PR, "head": HEAD, "at": "2026-01-18 10:00"})
+        given = self.file()["grants"]["pay-fix"]
+        self.assertRegex(given.pop("nonce"), r"^[0-9a-f]{12}$")   # 승인마다 새로 뽑는 값. 같은 분에 같은 값으로 다시 승인해도 지문이 달라진다
+        self.assertEqual(given, {"project": "acme-web", "url": PR, "head": HEAD, "at": "2026-01-18 10:00"})
+        mark = gate.stamp(RULE, self.file()["grants"]["pay-fix"])
         again = f"python3 -I {GATE.resolve()} --home {self.home.resolve()} --task pay-fix --still-on --grant {mark}"
         self.assertIn(f"- 2026-01-18 10:00 규칙: 2026-01-10 09:00 | 행동: merge | 대상: {PR} head {HEAD} 기준 브랜치 main | "
                       f"명령: gh pr merge {PR} --match-head-commit {HEAD} --squash | 결과: 아직\n"
                       f"  시험: npm run smoke\n  되돌리기: {REVERT}\n"   # 머지를 되돌리는 길은 그 PR에 묶이고 되돌리는 PR의 head도 고정한다
                       f"  직전 확인: {again}\n", out)
         self.assertIn(f"상태 폴더: {self.home.resolve()}\n", out)   # 어느 상태 폴더를 읽었는지 보인다
-        self.assertEqual(self.file()["grants"], {"pay-fix": {"project": "acme-web", "url": PR, "head": HEAD, "at": "2026-01-18 10:00"}})
         line = self.decisions().splitlines()[-1]   # 사람이 읽을 한 줄도 스크립트가 적는다
         self.assertRegex(line, rf"^- 2026-01-18 10:00 acme-web/pay-fix 자동\(merge\) \| 규칙: 2026-01-10 09:00 \| 대상: {re.escape(PR)} head {HEAD} "
                                r"기준 브랜치 main \| 조건: gate.py 모두 예\(켜짐, 멈춤 없음, .*\) \| 사용: 아직$")
@@ -611,7 +613,7 @@ class Auto(Base):
 
     def broken(self):
         """손으로 고쳤거나 쓰다 깨진 auto.json들. 하나라도 틀리면 파일 전체가 꺼짐이다."""
-        good = {"version": 1, "projects": {"acme-web": dict(RULE)}, "grants": {"pay-fix": {"project": "acme-web", "url": PR, "head": HEAD, "at": "2026-01-18 10:00"}}}
+        good = {"version": 1, "projects": {"acme-web": dict(RULE)}, "grants": {"pay-fix": {"project": "acme-web", "url": PR, "head": HEAD, "at": "2026-01-18 10:00", "nonce": "0a1b2c3d4e5f"}}}
         text = json.dumps(good, ensure_ascii=False)
         self.assertIsNone(inbox.auto_problem(good))
 
@@ -636,17 +638,21 @@ class Auto(Base):
         yield rule(deploy="npm run deploy")   # 칸이 남는다
         yield from (rule(since=v) for v in ("2026-01-10", "2026-02-31 09:00", "2026-01-10 99:77", "2026-1-10 9:00", "", None, 20260110))
         yield from (rule(repo=v) for v in (REPO + "/", REPO + ".git", REPO.replace("https", "http"), REPO + "/pull/12", "https://github.com/example", "", None,
-                                           REPO + "\n", REPO.replace("acme", "acmé"), ["x"]))
-        yield from (rule(base=v) for v in ("", "main branch", "-main", "main\n", None, "메인", "main..old", "release//x", "main/", "main.lock", "release/.x", "main.", "a@{b"))   # git이 받지 않는 이름
+                                           REPO + "\n", REPO.replace("acme", "acmé"), ["x"],
+                                           "https://git..example/team/repo", "https://github.com./example/acme-web", "https://github-.com/example/acme-web",
+                                           "https://github.com/exa..mple/acme-web"))   # 빈 조각이 낀 호스트와 `..`
+        yield from (rule(base=v) for v in ("", "main branch", "-main", "main\n", None, "메인", "main..old", "release//x", "main/", "main.lock", "release/.x", "main.", "a@{b", "HEAD"))   # git이 받지 않는 이름
         yield from (rule(method=v) for v in ("", "admin", "squash --admin", None, ["squash"]))
         yield from (rule(test=v) for v in ("", " npm run smoke", "npm run smoke\n", "npm run smoke\nrm -rf x", "npm run\x0bsmoke", "npm run\x00smoke", "npm\u2028run", "npm\u00a0run",
-                                           "npm run sm\ufffdke", "npm\u200brun", None, ["npm"], 1, "npm run 'smoke", 'echo "x'))   # 닫히지 않은 따옴표
+                                           "npm run sm\ufffdke", "npm\u200brun", None, ["npm"], 1, "npm run 'smoke", 'echo "x', "if true; then echo ok", "echo $("))   # 닫히지 않은 따옴표, 셸의 구문 오류
         yield from (rule(said=v) for v in ("", " ", "켜\n줘", None))
         yield from (grant(project=v) for v in ("demo-api", "", None))   # 켜지 않은 프로젝트의 승인
         yield from (grant(url=v) for v in (REPO, PR + "/files", PR + " --admin", PR.replace("12", "١٢"), None,
                                            PR.replace("acme-web", "other"), PR.replace("example", "someone"), REPO + "/pull/0", REPO + "/pull/012"))   # 켠 저장소 밖의 PR
         yield from (grant(head=v) for v in (HEAD[:7], HEAD.upper(), HEAD + "a", "", None))
         yield from (grant(at=v) for v in ("", "2026-01-18", None))
+        yield from (grant(nonce=v) for v in ("", "0A1B2C3D4E5F", "0a1b2c", None, 12))
+        yield {**good, "grants": {"pay-fix": {k: v for k, v in good["grants"]["pay-fix"].items() if k != "nonce"}}}
         yield {**good, "grants": {"Pay Fix": good["grants"]["pay-fix"]}}
         yield {**good, "grants": {"pay-fix": {**good["grants"]["pay-fix"], "state": "open"}}}
 
@@ -738,6 +744,16 @@ class Auto(Base):
         self.yes(self.still(new))
         self.assertEqual(self.on(now="2026-01-20T09:00:00", method="merge", test="npm run new-smoke").returncode, 0)   # 같은 값으로 다시 켜도 앞선 승인은 지워진다
         self.no("승인", self.still(new))
+
+    def test_the_same_grant_in_the_same_minute_is_still_a_new_one(self):
+        """껐다가 같은 분에 같은 값으로 다시 켜고 같은 PR·head를 다시 승인받아도, 끄기 전에 낸 줄의 직전 확인은 예가 되지 않는다."""
+        old = self.yes(self.grant())
+        self.assertEqual(self.off().returncode, 0)
+        self.assertEqual(self.on().returncode, 0)
+        new = self.yes(self.grant())
+        self.assertNotEqual(self.check(old), self.check(new))
+        self.no("승인", self.still(old))
+        self.yes(self.still(new))
 
     def test_two_commands_at_once_do_not_undo_each_other(self):
         """auto.json을 고치는 명령은 한 번에 하나만 돈다. 읽고 쓰는 사이에 다른 명령이 끼면 끈 프로젝트가 되살아난다."""
@@ -966,6 +982,13 @@ class Auto(Base):
         out = self.yes(self.grant(self.pr(headRefOid=head, baseRefOid=base), reviewed=reviewed, repo=repo))
         self.assertIn("바뀐 파일과 그 내용이 모두 같다", out)
         self.assertIn(f"--match-head-commit {head} ", out)
+        for method in ("merge", "rebase"):   # squash가 아니면 리뷰하지 않은 커밋이 기록에 그대로 들어간다. 리뷰한 커밋 그대로일 때만 한다
+            self.assertEqual(self.on(method=method).returncode, 0)
+            proc = self.gate(self.pr(headRefOid=head, baseRefOid=base), reviewed=reviewed, repo=repo)
+            self.no("리뷰한 head", proc)
+            self.assertIn("squash가 아니", proc.stdout)
+            self.yes(self.gate(self.pr(headRefOid=head, baseRefOid=base), reviewed=head, repo=repo))
+        self.assertEqual(self.on().returncode, 0)
         spaced = self.commit(repo, "pay.txt", "f ix\n", "space")   # 공백만 다른 변경도 다른 변경이다
         self.no("리뷰한 head", self.gate(self.pr(headRefOid=spaced, baseRefOid=base), reviewed=reviewed, repo=repo))
         head = self.commit(repo, "pay.txt", "fix\nmore\n", "after review")

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -22,7 +23,8 @@ AUTO_FILE = "auto.json"   # 묻지 않고 하는 머지를 켠 프로젝트와 g
 BAD = "\ufffd"       # 읽지 못한 글자
 TASK_ID = r"[a-z0-9][a-z0-9-]*"
 SEG = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
-REPO_URL = rf"https://[A-Za-z0-9][A-Za-z0-9.-]*/{SEG}/{SEG}"
+LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"   # 호스트 이름의 한 조각
+REPO_URL = rf"https://{LABEL}(?:\.{LABEL})*/{SEG}/{SEG}"
 PR_URL = REPO_URL + r"/pull/[1-9][0-9]*"
 METHODS = ("squash", "merge", "rebase")
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
@@ -93,16 +95,17 @@ def name_ok(value):
 
 
 def branch_ok(value):
-    """git이 브랜치 이름으로 받는 것만. 조각마다 글자나 숫자로 시작하고, `..`과 조각 끝의 `.`·`.lock`이 없다."""
-    return (isinstance(value, str) and re.fullmatch(rf"{SEG}(/{SEG})*", value) is not None and ".." not in value
+    """git이 브랜치 이름으로 받는 것 가운데 좁은 것만. 조각마다 글자나 숫자로 시작하고, `..`과 조각 끝의 `.`·`.lock`이 없고, `HEAD`가 아니다."""
+    return (isinstance(value, str) and re.fullmatch(rf"{SEG}(/{SEG})*", value) is not None and ".." not in value and value != "HEAD"
             and not any(part.endswith((".", ".lock")) for part in value.split("/")))
 
 
 def command_ok(value):
-    """한 줄이고 따옴표가 닫힌 명령인가. 실행하지 않고 글자만 본다."""
+    """한 줄이고 셸이 읽을 수 있는 명령인가(따옴표가 닫혔고 구문 오류가 없다). `sh -n`은 읽기만 하고 실행하지 않는다."""
     try:
-        return one_line(value) and bool(shlex.split(value))
-    except ValueError:
+        return (one_line(value) and bool(shlex.split(value))
+                and subprocess.run(["sh", "-n", "-c", value], capture_output=True, timeout=10).returncode == 0)
+    except (ValueError, OSError, subprocess.SubprocessError):
         return False
 
 
@@ -119,10 +122,11 @@ def shaped(pattern):
 
 
 # auto.json의 칸과 값. 칸이 모자라도 남아도 틀린 것이다
-AUTO_RULE = {"since": stamp_ok, "repo": lambda v: shaped(REPO_URL)(v) and not v.endswith(".git"),
+AUTO_RULE = {"since": stamp_ok, "repo": lambda v: shaped(REPO_URL)(v) and not v.endswith(".git") and ".." not in v,
              "base": branch_ok, "method": lambda v: isinstance(v, str) and v in METHODS,
              "test": command_ok, "said": one_line}
-AUTO_GRANT = {"project": name_ok, "url": shaped(PR_URL), "head": shaped(r"[0-9a-f]{40}"), "at": stamp_ok}
+AUTO_GRANT = {"project": name_ok, "url": shaped(PR_URL), "head": shaped(r"[0-9a-f]{40}"), "at": stamp_ok,
+              "nonce": shaped(r"[0-9a-f]{12}")}   # 승인마다 새로 뽑는다. 같은 분에 같은 값으로 다시 승인해도 지문이 달라진다
 
 
 def auto_problem(data):
