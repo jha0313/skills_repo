@@ -75,23 +75,40 @@ def cells(line):
     return [c.replace("\\|", "|").strip() for c in parts[1:-1]]
 
 
-def read_auto(text, warn):
-    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "test", "rollback", "spend"}}.
-    읽지 못한 줄과 두 번 나온 이름은 꺼진 것으로 본다."""
-    rows, head, inside, seen = {}, None, False, set()
+def tables(text):
+    """(제목 줄, 표의 줄들) 묶음. 줄마다 {머리 칸: 값}이고, 칸 수가 머리와 다른 줄은 None이다."""
+    title, head = "", None
     for line in (text or "").splitlines():
         if line.startswith("#"):
-            inside, head = line.strip() == AUTO_HEAD, None
+            title, head = line.strip(), None
+        elif line.strip().startswith("|"):
+            row = cells(line)
+            if head is None:
+                head = row
+            elif not all(re.fullmatch(r":?-+:?", c) for c in row):
+                yield title, dict(zip(head, row)) if len(row) == len(head) else None
+        elif line.strip():
+            head = None
+
+
+def read_projects(text):
+    """projects.md의 프로젝트 표 → {이름: 줄}. 두 번 나온 이름은 뺀다."""
+    rows, seen = {}, set()
+    for title, row in tables(text):
+        if title != AUTO_HEAD and row and row.get("이름"):
+            rows.pop(row["이름"], None) if row["이름"] in seen else rows.update({row["이름"]: row})
+            seen.add(row["이름"])
+    return rows
+
+
+def read_auto(text, warn):
+    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "test", "rollback", "spend"}}.
+    읽지 못한 줄(칸 수가 머리와 다른 줄 포함)과 두 번 나온 이름은 꺼진 것으로 본다."""
+    rows, seen = {}, set()
+    for title, item in tables(text):
+        if title != AUTO_HEAD:
             continue
-        if not inside or not line.strip().startswith("|"):
-            continue
-        row = cells(line)
-        if head is None:
-            head = row
-            continue
-        if all(re.fullmatch(r":?-+:?", c) for c in row):
-            continue
-        item = dict(zip(head, row))
+        item = item or {}
         name, since = item.get("이름", ""), item.get("켠 날", "")
         allow = [w for w in re.split(r"[,·\s]+", item.get("하는 것", "")) if w]
         try:
@@ -111,9 +128,25 @@ def read_auto(text, warn):
     return rows
 
 
-def rule_written(decisions, since):
-    """켠 날의 사용자 규칙이 decisions.md에 있는가. 그 날짜와 '규칙'이 한 줄에 있어야 한다."""
-    return any(since in line and "규칙" in line for line in (decisions or "").splitlines())
+def rollback_failed(home, project):
+    """그 프로젝트에서 '롤백 실패'로 사람을 기다리는 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다."""
+    found, root = [], home / "tasks"
+    for folder in sorted(root.iterdir()) if root.is_dir() else []:
+        head = read_brief(read(folder / "brief.md") or "")
+        body = read(folder / "result.md")
+        if head.get("project") != project or head.get("closed") or body is None:
+            continue
+        result = read_result(body)
+        if result["RESULT"] == "needs-human" and "롤백 실패" in result.get("HUMAN", ""):
+            found.append(folder.name)
+    return found
+
+
+def rule_written(decisions, since, project, word):
+    """켠 날의 사용자 규칙이 decisions.md에 있는가. `- <켠 날> <시각> <프로젝트> 규칙(<낱말들>)`로 시작하는 줄이어야 한다.
+    이름이 일부만 같은 다른 프로젝트의 줄이나 원문 속의 글자로는 켜지지 않는다."""
+    head = re.compile(rf"-\s+{re.escape(since)}\s+\S+\s+{re.escape(project)}\s+규칙\(([^)]*)\)")
+    return any(m and word in re.split(r"[·,\s]+", m[1]) for m in map(head.match, (decisions or "").splitlines()))
 
 
 def read_brief(text):
@@ -237,7 +270,11 @@ def board(home, today):
         out.append("우선순위: " + " > ".join(order))
     decisions = read(home / "decisions.md")
     for name, rule in read_auto(read(home / "projects.md"), warn).items():
-        noted = "" if rule_written(decisions, rule["since"]) else ", decisions.md에 그 날의 규칙이 없어 꺼진 것으로 본다"
+        words = rule["allow"] + (["spend"] if rule["spend"] else [])
+        missing = [w for w in words if not rule_written(decisions, rule["since"], name, w)]
+        noted = f", decisions.md에 그 날의 {'·'.join(missing)} 규칙이 없어 그것은 꺼진 것으로 본다" if missing else ""
+        stuck = rollback_failed(home, name)
+        noted += f", {short(stuck[0], 40)}의 롤백 실패가 풀릴 때까지 멈춤" if stuck else ""
         spend = f"써도 되는 것: {short(rule['spend'], 80)}" if rule["spend"] else ""
         what = " · ".join(x for x in ("·".join(rule["allow"]), spend) if x)
         out.append(f"묻지 않고: {short(name, 40)} {what} ({rule['since']} 켬{noted})")

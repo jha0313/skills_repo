@@ -201,11 +201,11 @@ def mem_free_pct():
         return None
 
 
-def herdr_screen(name):
-    """→ (화면 글, 까닭 | None)."""
+def herdr_screen(name, limit=30):
+    """→ (화면 글, 까닭 | None). limit는 기다릴 최대 초."""
     try:
         proc = subprocess.run(["herdr", "agent", "read", name, "--source", "visible", "--lines", "200"],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=limit)
     except (OSError, subprocess.SubprocessError):
         return "", "herdr-not-runnable"
     return (proc.stdout, None) if proc.returncode == 0 else ("", f"herdr-read-failed-exit-{proc.returncode}")
@@ -226,11 +226,19 @@ def main(argv=None):
     screen, notes = "", []
     if args.herdr_agent:
         deadline = time.monotonic() + max(args.wait, 0)
-        while True:  # /usage 화면은 주간 막대를 먼저, Fable 막대를 나중에 그린다
-            screen, why = herdr_screen(args.herdr_agent)
-            if why or parse_claude(screen, now)[1] is not None or time.monotonic() >= deadline:
+        screen, why = herdr_screen(args.herdr_agent)
+        while not why and parse_claude(screen, now)[1] is None:  # /usage 화면은 주간 막대를 먼저, Fable 막대를 나중에 그린다
+            left = deadline - time.monotonic()
+            if left <= 0:
                 break
-            time.sleep(1)
+            time.sleep(min(1, left))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            again, failed = herdr_screen(args.herdr_agent, max(left, 0.1))   # 다시 읽기도 남은 시간 안에서만
+            if failed:
+                break   # 먼저 읽은 화면을 쓴다
+            screen = again
         if why:
             notes.append(why)
     elif args.claude_screen:

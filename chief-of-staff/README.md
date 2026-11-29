@@ -55,17 +55,17 @@ python3 -I chief-of-staff/tests/run_tests.py        # 임시 폴더만 쓴다
 
 ## 묻지 않고 머지·배포 (기본은 꺼짐)
 
-설치한 그대로면 머지와 배포를 매번 묻는다. 프로젝트 하나를 두고 "머지랑 배포는 안전하면 묻지 말고 해"라고 말하면, 비서실장이 그 말을 `decisions.md`에 적고 `projects.md`의 `묻지 않고 하는 것` 표에 그 프로젝트 한 줄(하는 것, 배포 뒤 시험, 되돌리기)을 넣는다. 켜는 곳은 이 표 하나다.
+설치한 그대로면 머지와 배포를 매번 묻는다. 프로젝트 하나를 두고 "머지랑 배포는 안전하면 묻지 말고 해"라고 말하면, 비서실장이 그 말을 `decisions.md`에 적고 `projects.md`의 `묻지 않고 하는 것` 표에 그 프로젝트 한 줄(하는 것, 배포 뒤 시험, 배포를 되돌리는 명령)을 넣는다. 켜는 곳은 이 표 하나다.
 
 ```bash
-gh pr view <URL> --json state,isDraft,url,headRefOid,baseRefOid,mergeable,statusCheckRollup,files,changedFiles,mergeCommit \
+gh pr view <URL> --json state,isDraft,url,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,statusCheckRollup,files,changedFiles,mergeCommit \
   | python3 -I chief-of-staff/scripts/gate.py --task <id> --action merge --pr - \
       --reviewed <리뷰한 커밋> --review <판정 파일> --blocking 0 --irreversible no    # 읽기만 한다
 ```
 
-`gate.py`가 조건을 하나씩 본다: 켜져 있나, 비서실장이 결과를 확인했나, PR이 열려 있고 충돌이 없나, CI가 모두 초록인가, 리뷰한 커밋 그대로인가(기준 브랜치만 합쳤으면 patch-id로 확인), 막는 지적이 0개인가, 되돌릴 수 없는 변경(DB·비밀값·환경 변수·결제)이 없나, 배포 뒤 시험과 되돌리는 명령이 적혀 있나. 모두 "예"일 때만 작업자가 `--match-head-commit`으로 한 번 머지하고 시험을 돌린다. 시험이 실패하면 적어 둔 명령으로 되돌리고 무엇이 실패했는지 보고한다. 하나라도 "아니오"면 고치게 하거나 예전처럼 묻는다. 삭제·발송·게시·결제·운영 데이터 변경은 켜도 묻는다. 자세한 순서는 [auto.md](references/auto.md).
+`gate.py`가 조건을 하나씩 본다: 켜져 있나, 풀리지 않은 롤백 실패가 없나, 비서실장이 결과를 확인했나, 그 작업의 PR이고 프로젝트의 기준 브랜치로 가나, PR이 열려 있고 충돌이 없나, CI가 실제로 돌아 모두 통과했나, 리뷰한 커밋 그대로인가(기준 브랜치만 합쳤으면 변경이 공백까지 같은지 patch-id로 확인), 막는 지적이 0개인가, 되돌릴 수 없는 변경(DB·비밀값·환경 변수·결제)이 없나, 배포 뒤 시험이 있고 밖으로 나가는 명령이 아닌가. 모두 "예"일 때만 작업자가 `--match-head-commit`으로 한 번 머지하고 시험을 돌린다. 시험이 실패하면 머지 전에 정해 둔 길(머지는 되돌리는 PR, 배포는 표에 적은 명령)로 되돌리고 무엇이 실패했는지 보고한다. 하나라도 "아니오"면 고치게 하거나 예전처럼 묻는다. 삭제·발송·게시·결제·운영 데이터 변경은 켜도 묻는다. 자세한 순서는 [auto.md](references/auto.md).
 
-같은 표의 `하는 것`에 `push`를 적으면 ship 작업자가 묻지 않고 push하고 PR을 만든다(공개 저장소도 같다. 강제 push는 하지 않는다). `words`를 적으면 그 작업에서 한 "알아서 해"를 그 작업의 push·PR·머지·배포 승인으로, 같은 물음·같은 대상의 지난 "응"을 다시 쓸 수 있는 승인으로 받는다. `써도 되는 것` 칸에는 묻지 않고 써도 되는 돈·크레딧을 무엇에 얼마까지인지 적는다. 셋 다 적지 않으면 예전처럼 묻는다.
+같은 표의 `하는 것`에 `push`를 적으면 ship 작업자가 묻지 않고 push하고 PR을 만든다(공개 저장소도 같다. 강제 push는 하지 않는다). `words`를 적으면 그 작업에서 한 "알아서 해"를 그 작업의 push·PR·머지·배포 승인으로, 같은 물음·같은 대상의 지난 "응"을 다시 쓸 수 있는 승인으로 받는다(건너뛰는 것은 다시 묻는 일뿐이고 조건과 시험은 같다). `써도 되는 것` 칸에는 묻지 않고 써도 되는 돈·크레딧을 무엇에 얼마까지인지 적는다. 셋 다 적지 않으면 예전처럼 묻는다.
 
 ## 어느 모델로 보내나
 

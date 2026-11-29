@@ -9,4 +9,4 @@
 
 | 이름 | 켠 날 | 하는 것 | 배포 뒤 시험 | 되돌리기 | 써도 되는 것 |
 |---|---|---|---|---|---|
-| acme-web | 2026-01-10 | merge, deploy | npm run smoke -- --url https://acme.example | gh pr revert 12 로 만든 PR을 gh pr merge --squash 로 머지 | |
+| acme-web | 2026-01-10 | merge, deploy | npm run smoke -- --url https://acme.example | npm run deploy -- --to previous | |

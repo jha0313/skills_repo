@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """작업 하나를 어느 공급자·모델·effort로 보낼지 정한다. 표준 라이브러리만, 네트워크 없음.
-쓰는 것은 하나다: --task를 주면 판정 한 줄을 상태 폴더의 routing.log에 덧붙인다(--no-log면 쓰지 않는다).
+쓰는 것은 하나다: --task를 주면 판정 한 줄을 상태 폴더의 routing.log에 덧붙인다(--no-log면 쓰지 않는다). 적지 못하면 판정도 내지 않는다.
 
   usage.py --herdr-agent <Claude 세션> | route.py --kind ship --risky no --design no --verify no --unknown-cause no \
       --scoped yes --rote no --task <id> --workspace <작업 공간> --usage -
@@ -396,14 +396,21 @@ def stats(rows, bad, days, now, limits, path):
     def share(count):
         return f"{count}건 {round(count * 100 / len(tasks))}%"
 
+    def where(r):  # 띄우지 못한 판정은 보낸 것으로 세지 않는다. 기울기 규칙이 세는 것과 같다
+        if not r.get("provider"):
+            return None, "보낼 곳 없음"
+        if r.get("spawn") is False:
+            return None, "띄우지 못함"
+        return r["provider"], f"{r['provider']} {r.get('model') or '설정의 기본 모델'} {r.get('effort')}"
+
     sent = {}
     for r in tasks:
-        name = "보낼 곳 없음" if not r.get("provider") else f"{r['provider']} {r.get('model') or '설정의 기본 모델'} {r.get('effort')}"
-        sent[name] = sent.get(name, 0) + 1
+        sent[where(r)[1]] = sent.get(where(r)[1], 0) + 1
     out.append("보낸 곳:")
     out += [f"  {name}: {share(count)}" for name, count in sorted(sent.items(), key=lambda x: (-x[1], x[0]))]
-    by = {p: sum(r.get("provider") == p for r in tasks) for p in ("claude", "codex")}
-    out.append("공급자: " + " · ".join(f"{p} {share(n)}" for p, n in by.items()) + f" · 보낼 곳 없음 {share(len(tasks) - sum(by.values()))}")
+    by = {p: sum(where(r)[0] == p for r in tasks) for p in ("claude", "codex")}
+    out.append("공급자: " + " · ".join(f"{p} {share(n)}" for p, n in by.items())
+               + f" · 띄우지 못함 {share(sent.get('띄우지 못함', 0))} · 보낼 곳 없음 {share(sent.get('보낼 곳 없음', 0))}")
     levels = " · ".join(f"{lv} {sum(r.get('level') == lv for r in tasks)}" for lv in LEVELS)
     out.append(f"난이도: {levels} (직접 고름 {sum(r.get('level_by') == '직접 고름' for r in tasks)}건)")
     last = recent_providers(rows, None)[-LEAN_WINDOW:]
@@ -521,8 +528,8 @@ def main(argv=None):
         try:
             with open(log, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(line, ensure_ascii=False) + "\n")
-        except OSError as err:
-            logged = f"쓰지 못함({type(err).__name__}). 통계와 기울기 규칙에서 이 판정이 빠진다"
+        except OSError as err:  # 기록 없는 판정은 통계와 기울기 규칙을 틀리게 한다. 판정을 내지 않는다
+            sys.exit(f"route.py: routing.log에 적지 못함({type(err).__name__}): {log}. 상태 폴더를 확인한다. 띄우지 않고 미리 볼 때는 --no-log")
     if args.json:
         print(json.dumps({**result, "launch": launch_args, "preview": preview, "log": logged}, ensure_ascii=False))
     else:

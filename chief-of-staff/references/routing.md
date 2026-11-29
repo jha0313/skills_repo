@@ -8,7 +8,7 @@ python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --risky <yes|no> --
     --scoped <yes|no> --rote <yes|no> --task <id> --workspace <작업 공간> --usage <상태>/usage.json
 ```
 
-출력의 `brief의 model:` 줄을 brief의 `model`에 적고, `띄울 때 붙일 인자:`를 [dispatch.md](dispatch.md#띄우는-방법)의 명령에서 그 자리에 한 번 넣는다. `난이도:`와 `이유:` 줄은 brief의 `결정 기록`에 옮긴다. `--task`를 주면 판정이 [기록](#기록과-통계)에 한 줄 남는다. 띄우지 않고 미리 볼 때는 `--no-log`를 붙인다. 사용량은 작업자를 띄울 때마다 다시 읽는다. 읽은 지 60분 넘게 지난 `usage.json`은 `route.py`가 받지 않는다. `보낼 곳: 없음`이나 `띄워도 되나: 아니오`면 띄우지 않는다. Codex를 쓰지 않는 호스트에서는 `--without codex`를 붙인다. `띄우는 방식: 호스트의 Claude subagent만`이 나오면 Claude CLI가 없다는 뜻이다. herdr 세션으로 띄우지 않는다.
+출력의 `brief의 model:` 줄을 brief의 `model`에 적고, `띄울 때 붙일 인자:`를 [dispatch.md](dispatch.md#띄우는-방법)의 명령에서 그 자리에 한 번 넣는다. `난이도:`와 `이유:` 줄은 brief의 `결정 기록`에 옮긴다. `--task`를 주면 판정이 [기록](#기록과-통계)에 한 줄 남는다. 적지 못하면 판정도 내지 않는다(종료 코드가 0이 아니다). 띄우지 않고 미리 볼 때는 `--no-log`를 붙인다. 사용량은 작업자를 띄울 때마다 다시 읽는다. 읽은 지 60분 넘게 지난 `usage.json`은 `route.py`가 받지 않는다. `보낼 곳: 없음`이나 `띄워도 되나: 아니오`면 띄우지 않는다. Codex를 쓰지 않는 호스트에서는 `--without codex`를 붙인다. `띄우는 방식: 호스트의 Claude subagent만`이 나오면 Claude CLI가 없다는 뜻이다. herdr 세션으로 띄우지 않는다.
 
 ## 난이도
 
@@ -71,7 +71,7 @@ python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --risky <yes|no> --
 python3 -I <스킬>/scripts/route.py --stats --days 7 --usage <상태>/usage.json
 ```
 
-공급자·모델별 건수와 비율, 난이도별 건수와 직접 고른 수, 기울기 규칙이 돌 차례인지, 한도 상태를 낸다. "어디로 보내고 있나"는 기억이 아니라 이 출력으로 답한다. 기록에는 작업 id와 이유만 있다. 상태 폴더 밖으로 내보내지 않는다.
+공급자·모델별 건수와 비율(띄우지 못한 판정은 `띄우지 못함`으로 따로 센다), 난이도별 건수와 직접 고른 수, 기울기 규칙이 돌 차례인지, 한도 상태를 낸다. "어디로 보내고 있나"는 기억이 아니라 이 출력으로 답한다. 기록에는 작업 id와 이유만 있다. 상태 폴더 밖으로 내보내지 않는다.
 
 ## 사용량을 읽는 곳
 
@@ -86,7 +86,7 @@ python3 -I <스킬>/scripts/route.py --stats --days 7 --usage <상태>/usage.jso
   herdr agent read <쉬는 세션> --source visible --lines 200 | grep -A1 -E "^[[:space:]]*Current week \(all models\)[[:space:]]*$" | grep -Eq "[0-9]% used[[:space:]]*$" && herdr agent send-keys <쉬는 세션> Escape
   ```
 
-  `/usage` 화면은 주간 막대를 먼저 그리고 Fable 막대를 몇 초 뒤에 그린다. `--wait 20`은 Fable 막대가 보일 때까지 1초마다 다시 읽는다. 없이 한 번만 읽으면 `fable`이 `null`(`fable-weekly-not-on-screen`)이 된다. 20초를 기다려도 없으면 모름으로 둔다. 쉬는 세션의 상태 줄은 마지막으로 그려진 때의 값이라 묵었을 수 있다. 화면에 둘 다 있으면 `/usage` 화면의 값을 쓴다. 셋째 줄은 `/usage` 화면의 제목 줄과 그 바로 아래 막대를 함께 본 때만 Escape를 보낸다. 화면이 안 떴는데 보내면 다른 것을 닫는다. 초기화 시각이 이미 지난 화면은 옛 창의 값이라 읽지 않는다.
+  `/usage` 화면은 주간 막대를 먼저 그리고 Fable 막대를 몇 초 뒤에 그린다. `--wait 20`은 Fable 막대가 보일 때까지 1초마다 다시 읽는다. 없이 한 번만 읽으면 `fable`이 `null`(`fable-weekly-not-on-screen`)이 된다. 자는 시간과 다시 읽는 시간을 합쳐 20초를 넘기지 않고, 그때까지 없으면 모름으로 둔다. 쉬는 세션의 상태 줄은 마지막으로 그려진 때의 값이라 묵었을 수 있다. 화면에 둘 다 있으면 `/usage` 화면의 값을 쓴다. 셋째 줄은 `/usage` 화면의 제목 줄과 그 바로 아래 막대를 함께 본 때만 Escape를 보낸다. 화면이 안 떴는데 보내면 다른 것을 닫는다. 초기화 시각이 이미 지난 화면은 옛 창의 값이라 읽지 않는다.
 - **Codex 주간**: Codex 세션 기록에 남은 마지막 주간(7일 창) `rate_limits`. `age_h`가 그 값의 나이다. 본 뒤에 창이 새로 열렸으면 `null`이다(새 창의 값은 본 적이 없다). 다 읽지 못한 기록에 더 새 값이 있을 수 있을 때도 `null`이다. Codex 작업자를 한 번 띄우면 새 값이 생긴다. Codex 세션 화면 아래 줄의 `weekly NN% left`와 맞춰 본다.
 - **빈 메모리**: macOS `memory_pressure`, Linux `/proc/meminfo`.
 
