@@ -16,7 +16,7 @@ RESULTS = ("done", "needs-decision", "needs-human", "blocked", "failed")
 KINDS = ("ship", "run", "scout")
 KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "AFTER", "DECISION", "HUMAN", "FOLLOWUPS")
 AUTO_HEAD = "## 묻지 않고 하는 것"   # projects.md의 표. 없거나 비어 있으면 모두 묻는다
-AUTO_WORDS = ("merge", "deploy")
+AUTO_WORDS = ("merge", "deploy", "push", "words")
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
 DONE_SHOWN = 10
@@ -76,7 +76,7 @@ def cells(line):
 
 
 def read_auto(text, warn):
-    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "test", "rollback"}}.
+    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "test", "rollback", "spend"}}.
     읽지 못한 줄과 두 번 나온 이름은 꺼진 것으로 본다."""
     rows, head, inside, seen = {}, None, False, set()
     for line in (text or "").splitlines():
@@ -96,7 +96,7 @@ def read_auto(text, warn):
         allow = [w for w in re.split(r"[,·\s]+", item.get("하는 것", "")) if w]
         try:
             datetime.date.fromisoformat(since)
-            good = bool(name) and bool(allow) and all(w in AUTO_WORDS for w in allow)
+            good = bool(name) and all(w in AUTO_WORDS for w in allow) and bool(allow or item.get("써도 되는 것"))
         except ValueError:
             good = False
         if name in seen:
@@ -106,7 +106,7 @@ def read_auto(text, warn):
             warn.append(f"projects.md: 묻지 않고 하는 것의 '{short(name, 40) or '?'}' 줄을 읽지 못함. 꺼진 것으로 본다")
         else:
             rows[name] = {"since": since, "allow": allow, "test": item.get("배포 뒤 시험", ""),
-                          "rollback": item.get("되돌리기", "")}
+                          "rollback": item.get("되돌리기", ""), "spend": item.get("써도 되는 것", "")}
         seen.add(name)
     return rows
 
@@ -238,7 +238,9 @@ def board(home, today):
     decisions = read(home / "decisions.md")
     for name, rule in read_auto(read(home / "projects.md"), warn).items():
         noted = "" if rule_written(decisions, rule["since"]) else ", decisions.md에 그 날의 규칙이 없어 꺼진 것으로 본다"
-        out.append(f"묻지 않고: {short(name, 40)} {'·'.join(rule['allow'])} ({rule['since']} 켬{noted})")
+        spend = f"써도 되는 것: {short(rule['spend'], 80)}" if rule["spend"] else ""
+        what = " · ".join(x for x in ("·".join(rule["allow"]), spend) if x)
+        out.append(f"묻지 않고: {short(name, 40)} {what} ({rule['since']} 켬{noted})")
     out.append(f"== 지금 볼 것 ({len(top)})")
     out += [f"  {n}. {line_of(i)}" for n, i in enumerate(top, 1)] or ["  없음"]
     rest = [(name, sum(all(i is not t for t in top) for i in items)) for name, items in groups.items()]

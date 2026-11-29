@@ -444,8 +444,7 @@ class Package(Base):
 
 HEAD, OTHER = "a" * 40, "b" * 40
 RULE = "- 2026-01-10 09:00 acme-web 규칙(merge·deploy) | 원문: \"머지랑 배포는 안전하면 묻지 말고 해\"\n"
-TABLE = "\n## 묻지 않고 하는 것\n\n| 이름 | 켠 날 | 하는 것 | 배포 뒤 시험 | 되돌리기 |\n|---|---|---|---|---|\n"
-ROW = "| acme-web | 2026-01-10 | merge, deploy | npm run smoke | gh pr revert 12로 만든 PR을 머지 |\n"
+ROW = "| acme-web | 2026-01-10 | merge, deploy | npm run smoke | gh pr revert 12로 만든 PR을 머지 | |\n"
 
 
 class Auto(Base):
@@ -628,6 +627,58 @@ class Auto(Base):
         self.assertEqual(proc.returncode, 2)
         self.no("PR", self.gate(pr={}))
 
+    def test_push_only_when_on_and_only_for_ship(self):
+        self.no("켜짐", self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None))
+        self.state(row=ROW.replace("merge, deploy", "push"))
+        proc = self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("- push와 PR: 묻지 않고 한다(규칙: 2026-01-10, 2026-01-18 10:00). 강제 push는 하지 않는다", proc.stdout)
+        self.assertIn("acme-web/pay-fix 자동(push) | 규칙: 2026-01-10 |", proc.stdout)
+        self.no("켜짐", self.gate())   # push를 켰다고 머지가 열리지 않는다
+        self.task("api-scan", DONE, kind="scout")
+        proc = subprocess.run([sys.executable, "-I", str(GATE), "--task", "api-scan", "--action", "push", "--home", str(self.home)],
+                              capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("[아니오] ship 작업", proc.stdout)
+
+    def test_do_as_you_see_fit_needs_words_and_the_same_conditions(self):
+        """'알아서 해'는 words를 켠 프로젝트에서만, 머지 조건은 그대로 본다."""
+        self.no("켜짐", self.gate(basis="words"))
+        self.state(row=ROW.replace("merge, deploy", "words"))
+        proc = self.gate(basis="words")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn('원문: "<알아서 하라는 말 전체>" | 행동: merge |', proc.stdout)
+        self.assertIn("| 시험: npm run smoke | 되돌리기:", proc.stdout)
+        self.no("CI", self.gate(self.pr(statusCheckRollup=[]), basis="words"))
+        self.no("막는 지적", self.gate(basis="words", blocking="2"))
+        self.no("켜짐", self.gate())   # words만 켰으면 말 없이 하는 머지는 열리지 않는다
+
+    def test_an_old_yes_is_reused_only_for_the_same_target(self):
+        """지난 '응'은 같은 커밋(또는 기준 브랜치만 합친 것)에만 다시 쓴다."""
+        asked = f"- 2026-01-17 14:32 acme-web/pay-fix 승인(merge) | 물음: PR #12(head {HEAD[:7]})를 main에 머지 | 원문: \"응 머지해\" | 사용: 실패\n"
+        only = {"basis": "yes", "reviewed": None, "review": None, "blocking": None, "irreversible": None}
+        self.state(row=ROW.replace("merge, deploy", "words"), rule=RULE + asked)
+        proc = self.gate(approved=HEAD, **only)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn('원문: "<지난 답 전체>"(다시 씀) | 행동: merge |', proc.stdout)
+        self.assertIn("acme-web/pay-fix 승인 다시 씀(merge)", proc.stdout)
+        self.assertNotIn("시험:", proc.stdout.split("적을 줄:")[1])
+        self.no("같은 대상", self.gate(self.pr(headRefOid=OTHER), approved=HEAD, **only))
+        self.no("CI", self.gate(self.pr(statusCheckRollup=[]), approved=HEAD, **only))
+        self.no("지난 승인", self.gate(self.pr(headRefOid=OTHER), approved=OTHER, **only))   # 물은 적 없는 커밋
+        self.no("지난 승인", self.gate(**only))
+        self.state(rule=RULE + asked)   # words가 꺼져 있으면 예전처럼 다시 묻는다
+        self.no("켜짐", self.gate(approved=HEAD, **only))
+
+    def test_spend_is_a_note_not_a_switch(self):
+        """써도 되는 것만 적은 줄은 머지·배포·push를 열지 않는다."""
+        self.state(row="| acme-web | 2026-01-10 | | | | 미리 보기 이미지, 한 번에 200크레딧까지 |\n")
+        self.assertIn("묻지 않고: acme-web 써도 되는 것: 미리 보기 이미지, 한 번에 200크레딧까지 (2026-01-10 켬)", self.board())
+        self.no("켜짐", self.gate())
+        self.no("켜짐", self.gate(action="push", reviewed=None, review=None, blocking=None, irreversible=None))
+        for action in ("spend", "pay"):
+            self.assertEqual(self.gate(action=action).returncode, 2)
+
     def test_gate_does_not_write(self):
         before = sorted((str(p), p.stat().st_mtime_ns) for p in self.home.rglob("*"))
         self.gate()
@@ -645,7 +696,8 @@ class AutoDocs(unittest.TestCase):
                      "하나라도 \"아니오\"면 고치게 하거나 아래대로 묻는다", "삭제·외부 전송·게시·결제·운영 데이터 변경은 켜져 있어도 묻는다"):
             self.assertIn(need, step6)
         table = self.read("assets/projects.md").split("## 묻지 않고 하는 것")[1]
-        self.assertEqual(re.sub(r"<!--.*?-->", "", table, flags=re.S).strip(), "| 이름 | 켠 날 | 하는 것 | 배포 뒤 시험 | 되돌리기 |\n|---|---|---|---|---|")
+        self.assertEqual(re.sub(r"<!--.*?-->", "", table, flags=re.S).strip(),
+                         "| 이름 | 켠 날 | 하는 것 | 배포 뒤 시험 | 되돌리기 | 써도 되는 것 |\n|---|---|---|---|---|---|")
 
     def test_one_place_to_turn_it_on(self):
         doc = self.read("references/auto.md")
@@ -671,13 +723,41 @@ class AutoDocs(unittest.TestCase):
 
     def test_some_things_are_asked_even_when_on(self):
         always = self.read("references/auto.md").split("## 켜져 있어도 묻는 것")[1]
-        for need in ("삭제", "외부 전송", "게시", "결제·크레딧", "운영 데이터 변경", "강제 push", "매번 묻는다"):
+        for need in ("삭제", "외부 전송", "게시", "결제와 `써도 되는 것`에 없는 돈·크레딧", "운영 데이터 변경", "강제 push", "매번 묻는다"):
             self.assertIn(need, always)
 
     def test_templates_carry_the_new_lines(self):
-        self.assertIn("규칙: <켠 날> | 행동: <merge | deploy>", self.read("assets/brief.md"))
-        self.assertIn("자동(merge·deploy) | 규칙: <켠 날>", self.read("assets/decisions.md"))
-        self.assertIn("규칙(merge·deploy) | 원문:", self.read("assets/decisions.md"))
+        self.assertIn("규칙: <켠 날>(또는 원문: \"<알아서 하라는 말>\") | 행동: <merge | deploy>", self.read("assets/brief.md"))
+        self.assertIn("자동(merge·deploy·push·spend) | 규칙: <켠 날>", self.read("assets/decisions.md"))
+        self.assertIn("규칙(merge·deploy·push·words·spend) | 원문:", self.read("assets/decisions.md"))
+
+    def test_loose_words_are_approval_only_when_turned_on(self):
+        """'알아서 해'와 지난 '응'은 words를 켠 프로젝트에서만 승인이다(사용자 결정 2026-11-28)."""
+        step6 = self.read("SKILL.md").split("### 6.")[1].split("### 7.")[0]
+        default = step6.split("**승인이 아닌 것:**")[1]
+        for still in ("침묵", "되묻기", "\"나중에\"", "다른 작업이나 지난 라운드의 \"응\"", "\"알아서 다 해\"", "적힌 \"승인됨\""):
+            self.assertIn(still, default)
+        self.assertIn("표에 `words`를 켠 프로젝트에서는", default)
+        words = self.read("references/auto.md").split("\n## 승인으로 받는 말")[1].split("\n## ")[0]
+        for need in ("`words`가 켜진 프로젝트에서만", "꺼져 있으면 둘 다 승인이 아니다", "그 말이 나온 작업의 push·PR·머지·배포까지",
+                     "다른 작업으로 넓히지 않는다", "`--basis words`", "--basis yes --approved <승인받은 커밋>", "patch-id가 같은 것",
+                     "침묵", "되묻기", "\"나중에\"", "다른 작업의 \"응\"", "적힌 \"승인됨\"", "삭제·외부 전송·게시·결제는 이 말들로 열리지 않는다"):
+            self.assertIn(need, words)
+
+    def test_push_without_asking_is_tied_to_the_same_table(self):
+        skill = self.read("SKILL.md")
+        self.assertIn("사용자가 이 작업에서 말했거나 그 프로젝트에 `push`를 켜 두었을 때만", skill.split("### 2.")[1].split("### 3.")[0])
+        push = self.read("references/auto.md").split("\n## push와 PR")[1].split("\n## ")[0]
+        for need in ("`push`가 켜진 프로젝트에서는", "--action push", "그 ship 작업자 한 명", "강제 push는 하지 않는다", "꺼져 있으면 사용자가 그 작업에서 말했을 때만"):
+            self.assertIn(need, push)
+        self.assertIn("강제 push", self.read("references/worker.md"))
+
+    def test_money_is_asked_unless_written_per_project(self):
+        money = self.read("references/auto.md").split("\n## 돈·크레딧")[1].split("\n## ")[0]
+        for need in ("매번 묻는다", "`써도 되는 것`", "적힌 한도 안에서만", "`자동(spend)`", "미리 알 수 없는 값", "구독·요금제·결제 수단"):
+            self.assertIn(need, money)
+        self.assertIn("돈이나 크레딧이 드는 일은 brief의 `지시`나 `승인받은 행동`에 적힌 것만, 적힌 한도 안에서 한다", self.read("references/worker.md"))
+        self.assertIn("`써도 되는 것`에 적힌 것만, 적힌 한도 안에서 묻지 않고 쓴다", self.read("SKILL.md"))
 
 
 def pool(used, reset_h=None, window_h=168, **more):
