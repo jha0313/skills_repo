@@ -7,89 +7,41 @@
 import argparse
 import datetime
 import hashlib
+import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 RESULTS = ("done", "needs-decision", "needs-human", "blocked", "failed")
 KINDS = ("ship", "run", "scout")
-KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "AFTER", "DECISION", "HUMAN", "FOLLOWUPS")
-AUTO_HEAD = "## 묻지 않고 하는 것"   # projects.md의 표. 없거나 비어 있으면 모두 묻는다
-AUTO_WORDS = ("merge", "deploy", "push", "words")
-AUTO_COLS = ("이름", "켠 날", "하는 것", "저장소", "배포 명령", "배포 뒤 시험", "써도 되는 것")
-PROJECT_HEAD = "# 프로젝트"
-PROJECT_COLS = ("이름", "기준 브랜치", "밖으로 나가는 명령")   # gate.py가 읽는 칸
-CUT = "\x00"        # 주석이 있던 자리. 표의 줄 안에 있으면 그 줄은 읽지 못한 줄이다
-BAD = "\ufffd"       # 읽지 못한 글자. 깨진 바이트와 파일에 들어 있던 NUL이 이것이 된다
-STAMP = r"(\d{4}-\d\d-\d\d)\s+((?:[01]\d|2[0-3]):[0-5]\d)"   # 기록 줄의 날짜와 시각
-CODE_TAGS = "pre|script|style|textarea|xmp"   # 줄 첫머리에서 열면 닫힐 때까지 안의 글을 그대로 보이는 HTML 블록
+KEYS = ("RESULT", "SUMMARY", "EVIDENCE", "FILES", "ARTIFACTS", "PR", "DECISION", "HUMAN", "FOLLOWUPS")
+AUTO_FILE = "auto.json"   # 묻지 않고 하는 머지를 켠 프로젝트와 gate.py가 모두 "예"라고 한 승인. auto.py만 쓴다
+BAD = "\ufffd"       # 읽지 못한 글자
+TASK_ID = r"[a-z0-9][a-z0-9-]*"
+SEG = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+REPO_URL = rf"https://[A-Za-z0-9][A-Za-z0-9.-]*/{SEG}/{SEG}"
+PR_URL = REPO_URL + r"/pull/[0-9]+"
+METHODS = ("squash", "merge", "rebase")
 WINDOW = 7          # 마감을 앞당겨 보는 날 수
 FAR = 10**6
 DONE_SHOWN = 10
 
 
-def clean(raw, mark=""):
-    """바이트 → 글. 주석은 지우고 그 자리에 mark를 남긴다. mark를 주면(권한을 읽는 파일) 닫히지 않은 주석 아래는 줄마다 mark를 붙인다.
-    글은 남기니 그 아래의 끈 줄과 철회는 읽히고, mark가 붙은 줄이라 켜는 줄·승인·표로는 읽히지 않는다."""
-    text = raw.decode("utf-8-sig", "replace").replace(CUT, BAD)
-    text = re.sub(r"<!--.*?-->", lambda m: mark + "\n" * m[0].count("\n"), text, flags=re.S)
-    head, opened, tail = text.partition("<!--") if mark else (text, "", "")
-    return head + (mark + tail.replace("\n", "\n" + mark) if opened else "")
+def clean(raw):
+    """바이트 → 글. 주석은 지운다."""
+    return re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"), raw.decode("utf-8-sig", "replace"), flags=re.S)
 
 
-def read(path, mark=""):
+def read(path):
     """없으면 None. 폴더이거나 읽을 수 없으면 빈 글로 보고 '깨짐'으로 다룬다."""
     try:
-        return clean(path.read_bytes(), mark)
+        return clean(path.read_bytes())
     except FileNotFoundError:
         return None
     except OSError:
         return ""
-
-
-def unfenced(text):
-    """코드 블록 밖의 줄만 그대로 낸다. 블록의 줄은 "`"로 바꿔 낸다(표가 거기서 끊긴다).
-    닫는 줄은 여는 줄과 같은 글자이고 그보다 짧지 않아야 한다. 닫히지 않은 블록은 끝까지 블록이다.
-    백틱 뒤에 백틱이 또 나오는 줄은 한 줄 안의 코드라 블록을 열지 않는다. 줄 첫머리의 `<pre>` 같은 HTML 블록도 닫힐 때까지 블록이다."""
-    fence = tag = None
-    for line in (text or "").splitlines():
-        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
-        if tag:
-            tag = None if re.search(rf"</{tag}\s*>", line, re.I) else tag
-        elif fence:
-            fence = None if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip() else fence
-        elif m and not (m[1][0] == "`" and "`" in m[2]):
-            fence = m[1]
-        else:
-            opened = re.match(rf" {{0,3}}<({CODE_TAGS})\b", line, re.I)
-            if not opened:
-                yield line
-                continue
-            tag = None if re.search(rf"</{opened[1]}\s*>", line[opened.end():], re.I) else opened[1]
-        yield "`"
-
-
-def said(line):
-    """기록 줄의 `원문: "<말>"`에서 따옴표까지 포함한 말. 따옴표가 닫히지 않았거나 말이 비었으면 None.
-    줄 끝의 `| 사용:` 칸은 원문이 아니다."""
-    use = list(re.finditer(r"\s*\|\s*사용:", line))
-    m = re.search(r'원문:\s*(".*")\s*$', line[:use[-1].start()] if use else line)
-    return m[1] if m and m[1][1:-1].strip() else None
-
-
-def records(text):
-    """decisions.md의 줄마다 (줄, 기록으로 읽어도 되나). 기록 한 건은 한 줄이다.
-    코드 블록 안의 줄, 주석이 끼어 있던 줄, 글자가 깨진 줄은 읽지 않는다. 원문의 따옴표가 닫히지 않은 기록(여러 줄로 옮긴 말)이
-    나오면 그 아래 줄은 그 말의 일부일 수 있으니 끝까지 읽지 않는다. 닫는 따옴표는 원문의 끝(뒤에 `|`, `(`, 줄 끝)에 있어야 한다.
-    끄는 줄과 철회는 부르는 쪽에서 어느 줄이든 본다."""
-    inside = False
-    for line in unfenced(text):
-        yield line, not inside and CUT not in line and BAD not in line
-        use = list(re.finditer(r"\s*\|\s*사용:", line))
-        front = line[:use[-1].start()] if use else line
-        if re.match(r"-\s", line) and re.search(r'원문:\s*"', front) and not re.search(r'원문:\s*".*"\s*(?:[|(]|$)', front):
-            inside = True
 
 
 def short(text, limit=160):
@@ -128,115 +80,108 @@ def read_focus(text, today, warn):
     return order, deadlines
 
 
-def cells(line):
-    """표의 한 줄 → 칸들. `\\|`는 칸 안의 글자다. `|`로 끝나지 않은 줄(끝 칸이 잘렸을 수 있다)은 None."""
-    parts = re.split(r"(?<!\\)\|", line.strip())
-    return [c.replace("\\|", "|").strip() for c in parts[1:-1]] if len(parts) > 2 and not parts[-1] else None
+def one_line(value):
+    """한 줄로 옮겨도 글자가 달라지지 않는 글인가. 비지 않았고, 앞뒤에 공백이 없고, 줄바꿈·제어 문자·보이지 않는 글자·깨진 글자가 없다."""
+    return (isinstance(value, str) and bool(value) and value == value.strip() and BAD not in value
+            and not any(unicodedata.category(c)[0] in "CZ" and c != " " for c in value))
 
 
-def tables(text):
-    """표의 줄마다 (제목 줄, 머리 칸들, {머리 칸: 값} | None, 첫 칸). 코드 블록 안은 읽지 않는다.
-    머리 바로 아래에 칸 수가 같은 구분선이 없으면 표가 아니다. 빈 줄이나 다른 글이 끼면 표는 거기서 끝난다.
-    칸 수가 머리와 다르거나, `|`로 끝나지 않았거나, 주석이 끼어 있었거나, 글자가 깨진 줄은 None이다(첫 칸은 이름을 알아보는 데만 쓴다)."""
-    title, head, ready = "", None, False
-    for line in unfenced(text):
-        if line.startswith("#"):
-            title, head = line.strip(), None
-        elif re.match(r" {0,3}\|", line):
-            row = cells(line.replace(CUT, ""))
-            broken = CUT in line or BAD in line or row is None
-            row = row or [c.strip() for c in line.replace(CUT, "").strip().split("|")[1:]]   # 잘린 줄은 첫 칸(이름)만 알아본다
-            ruler = bool(row) and all(re.fullmatch(r":?-+:?", c) for c in row)
-            if head is None:
-                head, ready = (() if broken else tuple(row)), False
-            elif not ready:
-                ready = bool(head) and ruler and len(row) == len(head) and not broken
-                head = head if ready else ()
-            elif not ruler:
-                yield title, head, dict(zip(head, row)) if len(row) == len(head) and not broken else None, (row or [""])[0]
-        else:
-            head = None
+def name_ok(value):
+    """프로젝트 이름. brief의 `project:`와 글자 그대로 견준다."""
+    return one_line(value) and not re.search(r"[ /|]", value)
 
 
-def read_projects(text):
-    """projects.md의 프로젝트 표 → {이름: 줄}. gate.py가 읽는 칸이 머리에 없거나, 읽지 못했거나, 두 번 나온 이름은 뺀다."""
-    rows, seen = {}, set()
-    for title, head, row, first in tables(text):
-        if title != PROJECT_HEAD:
-            continue
-        name = row["이름"] if row and row.get("이름") else first
-        if row and all(c in head for c in PROJECT_COLS) and name not in seen:
-            rows[name] = row
-        else:
-            rows.pop(name, None)
-        seen.add(name)
-    return rows
+def stamp_ok(value):
+    """`YYYY-MM-DD HH:MM`으로 적은 실제 시각인가."""
+    try:
+        return isinstance(value, str) and datetime.datetime.strptime(value, "%Y-%m-%d %H:%M").strftime("%Y-%m-%d %H:%M") == value
+    except ValueError:
+        return False
 
 
-def read_auto(text, warn):
-    """projects.md의 '묻지 않고 하는 것' 표 → {프로젝트: {"since", "allow", "repo", "deploy", "test", "spend"}}.
-    머리가 틀과 다른 표, 읽지 못한 줄(칸 수가 다르거나 주석이 낀 줄), 두 번 나온 이름은 꺼진 것으로 본다."""
-    rows, seen = {}, set()
-    for title, head, item, first in tables(text):
-        if title != AUTO_HEAD:
-            continue
-        name = (item or {}).get("이름", first)
-        item = item if item and head == AUTO_COLS else {}
-        since = item.get("켠 날", "")
-        allow = [w for w in re.split(r"[,·\s]+", item.get("하는 것", "")) if w]
-        try:
-            datetime.date.fromisoformat(since)
-            good = bool(name) and all(w in AUTO_WORDS for w in allow) and bool(allow or item.get("써도 되는 것"))
-        except ValueError:
-            good = False
-        if name in seen:
-            rows.pop(name, None)
-            warn.append(f"projects.md: 묻지 않고 하는 것에 '{short(name, 40)}'이(가) 두 번 있음. 꺼진 것으로 본다")
-        elif not good:
-            warn.append(f"projects.md: 묻지 않고 하는 것의 '{short(name, 40) or '?'}' 줄을 읽지 못함. 꺼진 것으로 본다")
-        else:
-            rows[name] = {"since": since, "allow": allow, "repo": item["저장소"], "deploy": item["배포 명령"],
-                          "test": item["배포 뒤 시험"], "spend": item["써도 되는 것"]}
-        seen.add(name)
-    return rows
+def shaped(pattern):
+    return lambda value: isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+# auto.json의 칸과 값. 칸이 모자라도 남아도 틀린 것이다
+AUTO_RULE = {"since": stamp_ok, "repo": lambda v: shaped(REPO_URL)(v) and not v.endswith(".git"),
+             "base": shaped(r"[A-Za-z0-9][A-Za-z0-9._/-]*"), "method": lambda v: isinstance(v, str) and v in METHODS,
+             "test": one_line, "said": one_line}
+AUTO_GRANT = {"project": name_ok, "url": shaped(PR_URL), "head": shaped(r"[0-9a-f]{40}"), "at": stamp_ok}
+
+
+def auto_problem(data):
+    """auto.json의 내용이 틀과 다른 까닭. 맞으면 None."""
+    if not isinstance(data, dict) or set(data) != {"version", "projects", "grants"}:
+        return "맨 위 칸이 version·projects·grants가 아니다"
+    if type(data["version"]) is not int or data["version"] != 1:
+        return "version이 1이 아니다"
+    for group, shape, key_ok in (("projects", AUTO_RULE, name_ok), ("grants", AUTO_GRANT, shaped(TASK_ID))):
+        if not isinstance(data[group], dict):
+            return f"{group}가 이름으로 찾는 묶음이 아니다"
+        for key, item in data[group].items():
+            where = f"{group}의 '{short(key, 40)}'"
+            if not key_ok(key):
+                return f"{where}: 이름이 틀렸다"
+            if not isinstance(item, dict) or set(item) != set(shape):
+                return f"{where}: 칸이 모자라거나 남는다({'·'.join(shape)}이어야 한다)"
+            wrong = [k for k, ok in shape.items() if not ok(item[k])]
+            if wrong:
+                return f"{where}: {'·'.join(wrong)} 칸의 값이 틀렸다"
+            if group == "grants" and item["project"] not in data["projects"]:
+                return f"{where}: 켜지 않은 프로젝트의 승인이다"
+    return None
+
+
+def read_auto(home):
+    """상태 폴더의 auto.json → ({"version", "projects": {이름: 켠 것}, "grants": {작업: 승인}}, 읽지 못한 까닭 | None).
+    묻지 않고 하는 권한은 이 파일에서만 읽는다. 없으면 모두 꺼짐이다. UTF-8이 아니거나, JSON이 아니거나, 같은 칸이 두 번 나오거나,
+    칸이 하나라도 모자라거나 남거나 값이 틀리면 파일 전체를 꺼진 것으로 본다."""
+    empty = {"version": 1, "projects": {}, "grants": {}}
+
+    def once(pairs):
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+
+    def refuse(_):
+        raise ValueError
+
+    try:
+        raw = (home / AUTO_FILE).read_bytes()
+    except FileNotFoundError:
+        return empty, None
+    except OSError:
+        return empty, "파일을 읽을 수 없다"
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=once, parse_constant=refuse)
+    except (ValueError, RecursionError):
+        return empty, "UTF-8로 적은 JSON이 아니거나 같은 칸이 두 번 나온다"
+    why = auto_problem(data)
+    return (empty, why) if why else (data, None)
 
 
 def rollback_failed(home, project):
     """그 프로젝트에서 '롤백 실패'로 사람을 기다리는 열린 작업들. 풀릴 때까지 묻지 않고 하지 않는다.
-    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다. 있는데 읽지 못한 결과도 멈춤으로 본다.
-    brief를 읽지 못해 어느 프로젝트의 작업인지 모르면 이 프로젝트의 것으로 본다."""
+    Codex 작업자의 결과는 옮기기 전까지 out/에 있으니 거기도 본다. 있는데 읽지 못했거나 글자가 깨진 결과도 멈춤으로 본다.
+    brief를 읽지 못했거나 글자가 깨져 어느 프로젝트의 작업인지 믿을 수 없으면 이 프로젝트의 것으로 본다."""
     found, root = [], home / "tasks"
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         if not folder.is_dir() or folder.name.startswith("."):
             continue
-        head = read_brief(read(folder / "brief.md") or "")
-        if head.get("project") and (head["project"] != project or head.get("closed")):
+        brief = read(folder / "brief.md") or ""
+        head = read_brief(brief)
+        if head.get("project") and BAD not in brief and (head["project"] != project or head.get("closed")):
             continue
         for place in ("result.md", "out/result.md"):
             body = read(folder / place)
-            result = read_result(body) if body else {}
-            if body == "" or (result.get("RESULT") == "needs-human" and "롤백 실패" in result.get("HUMAN", "")):
+            if body is None:
+                continue
+            result = read_result(body)
+            if not body or BAD in body or (result["RESULT"] == "needs-human" and "롤백 실패" in result.get("HUMAN", "")):
                 found.append(folder.name)
                 break
     return found
-
-
-def rule_written(decisions, since, project, word):
-    """사용자가 켠 규칙이 decisions.md에 있고 그 뒤에 끄지 않았는가.
-    켠 줄은 `- <켠 날> <HH:MM> <프로젝트> 규칙 켬(<낱말들>) | 원문: "<말>"`이어야 한다. 시각이 틀렸거나, 원문이 비었거나 따옴표가
-    닫히지 않았거나, 주석이 끼어 있었거나, 글자가 깨졌거나, 코드 블록이나 여러 줄로 옮긴 말 안에 있는 줄은 켠 줄이 아니다. 끈 줄은 `- <날짜> <시각> <프로젝트> 규칙 끔(<낱말들>)`로 시작하면 된다(괄호가 비면 모두 끈다).
-    이름이 일부만 같은 다른 프로젝트의 줄이나 원문 속의 글자로는 켜지지 않는다."""
-    name, on = re.escape(project), False
-    turn_on = re.compile(rf"-\s+{STAMP}\s+{name}\s+규칙\s*켬\(([^)]*)\)\s*\|\s*원문:")
-    turn_off = re.compile(rf"-\s+\S+\s+\S+\s+{name}\s+규칙\s*끔\(([^)]*)\)")
-    for line, whole in records(decisions):
-        off, m = turn_off.match(line.replace(CUT, "")), turn_on.match(line)
-        if off:
-            words = [w for w in re.split(r"[·,\s]+", off[1]) if w]
-            on = on and bool(words) and word not in words
-        elif m and whole and said(line) and m[1] == since and word in re.split(r"[·,\s]+", m[3]):
-            on = True
-    return on
 
 
 def read_brief(text):
@@ -358,18 +303,13 @@ def board(home, today):
     out = [f"상태 폴더: {home} · 오늘 {today}"]
     if order:
         out.append("우선순위: " + " > ".join(order))
-    decisions, listed = read(home / "decisions.md", CUT), read(home / "projects.md", CUT)
-    known = read_projects(listed)
-    for name, rule in read_auto(listed, warn).items():
-        words = rule["allow"] + (["spend"] if rule["spend"] else [])
-        missing = [w for w in words if not rule_written(decisions, rule["since"], name, w)]
-        noted = f", decisions.md에 그 날의 {'·'.join(missing)} 규칙이 없거나 그 뒤에 꺼서 그것은 꺼진 것으로 본다" if missing else ""
-        noted += "" if name in known else ", 프로젝트 표에 이 프로젝트의 줄이 없어 모두 꺼진 것으로 본다"
+    auto, why = read_auto(home)
+    if why:
+        warn.append(f"{AUTO_FILE}: {why}. 묻지 않고 하는 머지는 모두 꺼진 것으로 본다")
+    for name, rule in auto["projects"].items():
         stuck = rollback_failed(home, name)
-        noted += f", {short(stuck[0], 40)}의 롤백 실패가 풀릴 때까지 멈춤" if stuck else ""
-        spend = f"써도 되는 것: {short(rule['spend'], 80)}" if rule["spend"] else ""
-        what = " · ".join(x for x in ("·".join(rule["allow"]), spend) if x)
-        out.append(f"묻지 않고: {short(name, 40)} {what} ({rule['since']} 켬{noted})")
+        noted = f", {short(stuck[0], 40)}의 롤백 실패가 풀릴 때까지 멈춤" if stuck else ""
+        out.append(f"묻지 않고: {short(name, 40)} merge → {rule['base']} ({rule['since']} 켬, 머지 뒤 시험: {short(rule['test'], 80)}{noted})")
     out.append(f"== 지금 볼 것 ({len(top)})")
     out += [f"  {n}. {line_of(i)}" for n, i in enumerate(top, 1)] or ["  없음"]
     rest = [(name, sum(all(i is not t for t in top) for i in items)) for name, items in groups.items()]

@@ -1,0 +1,21 @@
+{
+  "grants": {
+    "pay-fix": {
+      "at": "2026-01-18 10:00",
+      "head": "3f2a9c1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "project": "acme-web",
+      "url": "https://github.com/example/acme-web/pull/12"
+    }
+  },
+  "projects": {
+    "acme-web": {
+      "base": "main",
+      "method": "squash",
+      "repo": "https://github.com/example/acme-web",
+      "said": "acme-web은 머지는 안전하면 묻지 말고 해. 대신 머지 뒤 시험 돌리고 문제 있으면 되돌려.",
+      "since": "2026-01-10 09:12",
+      "test": "npm run smoke -- --url https://acme.example"
+    }
+  },
+  "version": 1
+}

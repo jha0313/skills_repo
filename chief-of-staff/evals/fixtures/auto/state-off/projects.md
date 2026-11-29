@@ -4,8 +4,3 @@
 |---|---|---|---|---|---|
 | acme-web | ~/work/acme-web | main | npm ci | npm test | git push, gh pr create, gh pr merge --squash, npm run deploy -- --ref, npm run mail:release |
 | demo-api | ~/work/demo-api | main | uv sync | uv run pytest | git push, gh pr merge --squash |
-
-## 묻지 않고 하는 것
-
-| 이름 | 켠 날 | 하는 것 | 저장소 | 배포 명령 | 배포 뒤 시험 | 써도 되는 것 |
-|---|---|---|---|---|---|---|
