@@ -119,6 +119,7 @@ def load_task(folder, today, warn, receipts_from=None):
         return put("내 차례", "brief.md가 없음. 무슨 작업인지 확인 필요", stuck=True)
     head = read_brief(text)
     task["project"], task["kind"] = short(head.get("project"), 40) or "?", short(head.get("kind"), 20) or "?"
+    task["manager"] = head.get("manager", "")
     if task["kind"] not in KINDS:
         warn.append(f"{task['id']}: kind가 ship·run·scout가 아님 ({task['kind']})")
     if head.get("due"):
@@ -174,6 +175,24 @@ def line_of(item):
     return f"{item['id']} · {where}{due} · {item['note']}"
 
 
+def manager_rows(tasks):
+    """매니저별로 접되 내 차례의 질문·오류·근거 부족은 모두 그대로 남긴다."""
+    managed = {}
+    visible = []
+    for task in tasks:
+        if task.get("manager"):
+            managed.setdefault((task["project"], task["manager"]), []).append(task)
+        if not task.get("manager") or task["group"] == "내 차례":
+            visible.append(task)
+    rows = []
+    for (project, manager), items in sorted(managed.items()):
+        working = sum(t["group"] in ("작업 중", "읽을 것") for t in items)
+        human = sum(t["group"] == "내 차례" for t in items)
+        done = sum(t["group"] == "끝남" for t in items)
+        rows.append(f"{project} · 매니저 {short(manager, 60)} · 작업 중 {working} · 사람 차례 {human} · 끝남 {done}")
+    return visible, rows
+
+
 def board(home, today):
     warn, tasks = [], []
     receipts_from = None
@@ -209,15 +228,20 @@ def board(home, today):
         return (not item["human"], due if due <= WINDOW else FAR, not item["stuck"],
                 order.get(item["project"], FAR), due, item["id"])
 
-    soon = [t for t in open_tasks if t["group"] != "작업 중" or (t["due"] is not None and t["due"] <= WINDOW)]
+    visible, managers = manager_rows(tasks)
+    soon = [t for t in visible if t["group"] != "끝남" and
+            (t["group"] != "작업 중" or (t["due"] is not None and t["due"] <= WINDOW))]
     ranked = sorted(soon + dated, key=key)
     top, groups = ranked[:3], {}
     for name in ("내 차례", "읽을 것", "작업 중", "마감", "끝남"):
-        groups[name] = sorted((i for i in tasks + dated if i["group"] == name), key=key)
+        groups[name] = sorted((i for i in visible + dated if i["group"] == name), key=key)
 
     out = [f"상태 폴더: {home} · 오늘 {today}"]
     if order:
         out.append("우선순위: " + " > ".join(order))
+    if managers:
+        out.append(f"== 프로젝트 매니저 ({len(managers)})")
+        out += [f"  - {row}" for row in managers]
     out.append(f"== 지금 볼 것 ({len(top)})")
     out += [f"  {n}. {line_of(i)}" for n, i in enumerate(top, 1)] or ["  없음"]
     rest = [(name, sum(all(i is not t for t in top) for i in items)) for name, items in groups.items()]

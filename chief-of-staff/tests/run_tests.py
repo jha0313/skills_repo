@@ -170,6 +170,77 @@ class Sorting(Base):
         self.assertEqual(self.order("작업 중"), ["working"])
 
 
+class Managers(Base):
+    def test_three_managed_tasks_fold_into_one_row(self):
+        for n in range(3):
+            self.task(f"autokliq-work-{n}", manager="pilot", project="autokliq")
+        out = self.board()
+        row = "autokliq · 매니저 pilot · 작업 중 3 · 사람 차례 0 · 끝남 0"
+        self.assertEqual(out.count(row), 1)
+        self.assertNotIn("autokliq-work-", out)
+
+    def test_people_stay_visible_in_top_and_their_section(self):
+        self.task("autokliq-work", manager="pilot", project="autokliq")
+        for tid, result, head in (
+                ("autokliq-decision", "RESULT: needs-decision\nDECISION: 머지할까?\n", {}),
+                ("autokliq-human", "RESULT: needs-human\nHUMAN: 로그인\n", {}),
+                ("autokliq-ask", None, {"ask": "어느 쪽?"})):
+            self.task(tid, result, manager="pilot", project="autokliq", **head)
+        out = self.board()
+        self.assertEqual(set(self.order()), {"autokliq-decision", "autokliq-human", "autokliq-ask"})
+        self.assertIn("작업 중 1 · 사람 차례 3 · 끝남 0", out)
+        self.assertIn("머지할까?", self.section("내 차례", out))
+        self.assertIn("로그인", self.section("내 차례", out))
+        self.assertIn("어느 쪽?", self.section("내 차례", out))
+
+    def test_unmanaged_board_is_byte_for_byte_unchanged(self):
+        self.task("plain")
+        expected = (f"상태 폴더: {self.home} · 오늘 {TODAY}\n"
+                    "== 지금 볼 것 (0)\n  없음\n"
+                    "나머지: 내 차례 0 · 읽을 것 0 · 작업 중 1 · 끝남 0\n"
+                    "== 내 차례 (0)\n== 읽을 것 (0)\n== 작업 중 (1)\n"
+                    "  - plain · acme-web/run · 시작 2026-01-15 09:00, 결과 없음\n== 끝남 (0)\n")
+        self.assertEqual(self.board(), expected)
+        folder = self.home / "tasks/plain"
+        with (folder / "brief.md").open("a") as stream:
+            stream.write("manager: body-is-not-a-header\n")
+        self.assertEqual(self.board(), expected)
+
+    def test_counts_include_pending_review_and_only_closed_is_done(self):
+        self.task("work", manager="pilot")
+        self.task("review", DONE, manager="pilot")
+        self.task("closed", DONE, manager="pilot", closed="2026-01-17 받아들임")
+        out = self.board()
+        self.assertIn("작업 중 2 · 사람 차례 0 · 끝남 1", out)
+        self.assertEqual(self.order("읽을 것"), [])
+        self.assertEqual(self.order("끝남"), [])
+
+    def test_manager_errors_are_never_hidden(self):
+        for tid, result in (("failed", "RESULT: failed\nSUMMARY: 검사 실패\n"),
+                            ("broken", "RESULT: 무엇\n"),
+                            ("receipt", "RESULT: done\nSUMMARY: 완료\n")):
+            self.task(tid, result, manager="pilot")
+        out = self.board()
+        self.assertIn("작업 중 0 · 사람 차례 3 · 끝남 0", out)
+        self.assertEqual(set(self.order("내 차례")), {"failed", "broken", "receipt"})
+        self.assertIn("근거 없음", out)
+
+    def test_grouping_uses_both_project_and_manager_and_keeps_plain_tasks(self):
+        self.task("one", manager="pilot")
+        self.task("two", manager="other")
+        self.task("three", manager="pilot", project="demo-api")
+        self.task("plain", manager="")
+        self.assertIn("== 프로젝트 매니저 (3)", self.board())
+        self.assertEqual(self.order("작업 중"), ["plain"])
+
+    def test_project_deadlines_and_warnings_stay_visible(self):
+        self.focus("2026-01-19 acme-web: 공개 시연\n")
+        self.task("work", manager="pilot", kind="잘못된 종류")
+        out = self.board()
+        self.assertIn("공개 시연 (열린 작업 1개)", out)
+        self.assertIn("kind가 ship·run·scout가 아님", out)
+
+
 class BrokenResults(Base):
     def assert_broken(self, result):
         self.task("bad", result)
