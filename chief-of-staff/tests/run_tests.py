@@ -456,9 +456,10 @@ SHIPPED = DONE + f"PR: {PR}\n"
 SAID = "머지는 안전하면 묻지 말고 해"
 ON = {"project": "acme-web", "repo": REPO, "base": "main", "method": "squash", "test": "npm run smoke", "said": SAID}
 RULE = {"since": "2026-01-10 09:00", **{k: v for k, v in ON.items() if k != "project"}}
-REVERT = (f"gh pr revert {PR} 로 되돌리는 PR을 만든다(이미 만든 것이 있으면 새로 만들지 않고 그것을 쓴다). "
-          "그 PR에 되돌리는 커밋 하나만 있는지 보고(다른 커밋이 더해졌으면 머지하지 않고 롤백 실패다) head 커밋을 읽어 "
-          "gh pr merge <되돌리는 PR URL> --match-head-commit <그 head> --squash 으로 한 번 머지한다")
+REVERT = (f"gh pr revert {PR} 로 되돌리는 PR을 만든다(그 PR을 되돌리는 PR이 이미 있으면 만들지도 머지하지도 않고 롤백 실패다). "
+          "그 PR에 되돌리는 커밋 하나만 있고 기준 브랜치가 main인지 보고(아니면 머지하지 않고 롤백 실패다) head 커밋을 읽어 "
+          "gh pr merge <되돌리는 PR URL> --match-head-commit <그 head> --squash 으로 한 번 머지한다. "
+          "머지된 뒤 시험을 한 번 더 돌려 통과해야 되돌린 것이다(통과하지 못하면 롤백 실패다)")
 HUMAN = "RESULT: needs-human\nHUMAN: 롤백 실패. PR #11이 main에 머지된 채다\n"
 
 
@@ -1077,6 +1078,11 @@ class AutoDocs(unittest.TestCase):
                      "머지가 곧 배포인 프로젝트는 그 시험이 배포 뒤 시험이다"):
             self.assertIn(need, top)
         self.assertIn("작업자가 속인 결과", first)
+        limits = top.split("**알고 두는 한계.**")[1]   # 막지 않기로 한 것은 숨기지 않고 첫머리에 적는다
+        for need in ("머지한 뒤 작업자가 끊기면", "시험과 되돌리기가 저절로 이어지지 않는다", "사람이 볼 때까지 머지된 판이 그대로 나가 있다",
+                     "사람이 따로 머지하면", "켠 뒤에 그 저장소에 더해진 자동화", "다시 확인하지 않는다",
+                     "`project:` 줄이 이름 가운데에서 잘려 다른 온전한 이름으로 읽히면", "머지 뒤 시험이 잡지 못하는 문제는 그대로 나간다"):
+            self.assertIn(need, limits)
         self.assertIn("`auto.json`: 묻지 않고 하는 머지를 켠 프로젝트와 승인(`auto.py`만 쓴다. 기본은 없다)", self.read("SKILL.md"))
 
     def test_asking_is_still_the_default(self):
@@ -1100,9 +1106,12 @@ class AutoDocs(unittest.TestCase):
                      "다시 켜거나 끄면 그 프로젝트에 적혀 있던 승인이 지워진다", "작업자의 직전 확인이 `아니오`를 내니", "**이미 머지된 줄은 철회로 바꾸지 않는다.**",
                      "끈 뒤여도 시험과 되돌리기를 끝내게 둔다", "`auto.json`이 없으면 모두 꺼진 것이다", "칸이 하나라도 모자라거나 남거나 값이 틀리면 파일 전체를 꺼진 것으로 본다",
                      "손으로 고치지 않고 사용자에게 알린다",
-                     "**켜기 전에 머지가 저절로 일으키는 것을 확인한다.**", "배포만 하면 켤 수 있다",
-                     "머지될 때마다 밖으로 무엇을 보내거나(메일·메시지) 게시하거나 결제하는 자동화가 있으면 켜지 않는다", "무엇이 도는지 모르면 켜지 않고 사용자에게 묻는다",
-                     "셸이 읽지 못하는 명령(닫히지 않은 따옴표, 구문 오류)은 받지 않는다", "작업자는 머지된 커밋을 꺼낸 작업 공간에서 돌린다", "git이 받는 브랜치 이름"):
+                     "**켜기 전에 그 저장소를 확인한다.**", "하나라도 있으면 켜지 않는다", "모르면 켜지 않고 사용자에게 묻는다",
+                     "- 서브모듈(`.gitmodules`)", "- git 훅(", "`post-checkout`", "`core.hooksPath`",
+                     "- 머지나 PR(열림·머지)에 걸려 밖으로 무엇을 보내거나(메일·메시지) 게시하거나 결제하는 자동화(워크플로, 웹훅)",
+                     "기준 브랜치에 머지되면 배포만 하는 자동화는 괜찮다", "켠 뒤에 더해진 것은 다시 확인하지 않는다",
+                     "셸이 읽지 못하는 명령(닫히지 않은 따옴표, 구문 오류)은 받지 않는다", "작업자는 머지된 커밋을 꺼낸 작업 공간에서 돌린다",
+                     "`/`로 나눈 조각마다 영문자나 숫자로 시작하고 영문자·숫자·`_`·`.`·`-`만 쓴 이름만 받는다", "`HEAD`"):
             self.assertIn(need, on)
         for flag in ("--project", "--repo", "--base", "--method", "--test", "--said"):   # 명령이 받는 칸을 표가 모두 설명한다
             self.assertIn(f"| `{flag}` |", on)
@@ -1115,6 +1124,10 @@ class AutoDocs(unittest.TestCase):
         self.assertIn("조건을 맞추려고 값을 고르지 않는다", doc)
         self.assertIn("하나라도 \"아니오\"면 아무것도 적지 않는다", doc)
         self.assertIn("`gate.py`는 읽기만 한다", doc)
+        self.assertNotIn("git이 받는 브랜치 이름", doc)   # 실제로는 그보다 좁게 받는다
+        for name, ok in (("main", True), ("release/2026.01", True), ("feat_x-1", True), ("HEAD", False), ("release/+fix", False), ("-main", False),
+                         ("main..old", False), ("main.lock", False), ("main.", False), ("메인", False), ("a b", False)):
+            self.assertEqual(inbox.branch_ok(name), ok, name)   # 문서에 적은 그대로 받는다
 
     def test_the_condition_table_names_what_the_script_checks(self):
         table = self.read("references/auto.md").split("## 조건")[1].split("\n## ")[0]
@@ -1127,59 +1140,64 @@ class AutoDocs(unittest.TestCase):
     def test_failed_test_rolls_back_then_reports(self):
         steps = self.read("references/auto.md").split("## 순서")[1].split("\n## ")[0]
         for need in ("출력의 줄을 brief의 `승인받은 행동`에 그대로 옮긴다", "글자를 바꾸지 않는다", "`decisions.md`의 줄은 명령이 이미 적었다",
-                     "시험이 실패하면 작업자가 `되돌리기:`를 한 번 실행하고", "무엇이 실패했고 무엇을 되돌렸는지 **지금 볼 것**에",
-                     "되돌리기도 실패하면", "더 하지 않고 멈춘다", "보고 **맨 위**에", "한 줄은 한 번만 실행한다", "`--match-head-commit`",
-                     "머지한 뒤에 끊겼으면", "다시 머지하지 않고", "`직전 확인:`을 돌리고", "밖에 반영된 것을 본 뒤 `시험:`을 돌린다",
-                     "작업자는 시험을 돌리기 전에 결과 파일에 \"아직 되돌리지 않음\"을 먼저 적고",
-                     "어떤 결과를 쓰든(`needs-decision` 포함) 그 글을 남긴다",
-                     "그 PR을 되돌리는 PR이 이미 있으면 시험하지 않는다", "머지가 도는 중이면 기다리고", "열려 있기만 하면 `되돌리기:`의 남은 부분을 잇는다",
-                     "가장 최근 결과(`result.md`, 이어 시키며 옮겼으면 번호가 가장 큰 `result-N.md`)를 본다", "시험을 다시 돌리지 않고 `되돌리기:`부터 잇게 한다",
-                     "한 번 시작한 시험은 다시 돌려 통과해도 통과가 아니다", "그 글이 없으면 `시험:`부터 잇게 한다",
-                     "이미 머지된 줄을 이을 때는 `직전 확인:`을 다시 돌리지 않는다",
-                     "brief 그 줄의 `결과:`는 3번이나 4번을 밖의 결과로 확인한 뒤에만 채운다",
-                     "`결과:`를 채우거나 철회로 바꾸면 남은 일을 맡길 줄이 없어진다",
-                     "작업자가 도는지 보고, 돌면 기다리고, 멈췄으면 6번대로 잇게 한다",
+                     "`직전 확인:`을 돌리고", "결과 파일에 \"머지 뒤 확인 필요\"를 먼저 적고", "밖에 반영된 것을 본 뒤 `시험:`을 돌린다",
+                     "시험이 실패하면 작업자가 `되돌리기:`를 한 번 실행하고", "되돌린 뒤 `시험:`을 한 번 더 돌려 통과하면 `failed`로 끝낸다",
+                     "무엇이 실패했고 무엇을 되돌렸는지 **지금 볼 것**에",
+                     "되돌리기가 실패했거나 되돌린 뒤의 시험이 통과하지 못하면", "더 하지 않고 멈춘다", "보고 **맨 위**에", "한 줄은 한 번만 실행한다", "`--match-head-commit`",
                      "`auto.py grant`를 다시 돌려 새 줄을 쓴다", "옛 줄의 직전 확인은 그때부터 `아니오`를 낸다"):
             self.assertIn(need, steps)
-        self.assertIn("묻지 않고 한 머지는 시험이 통과한 근거가 없으면 닫지도, `결과:`를 채우지도, 철회로 바꾸지도 않고 [auto.md](references/auto.md#순서) 6번대로 잇게 한다",
-                      self.read("SKILL.md").split("### 6.")[1])
         worker = self.read("references/worker.md").split("## 승인받은 행동")[1].split("## ")[0]
-        for need in ("`결과: 아직`인 줄만", "`시험:`·`되돌리기:`·`직전 확인:`이 모두 있어야 한다", "`되돌리기:`를 한 번 실행하고",
-                     "무엇이 실패했고 무엇을 되돌렸는지", "되돌리면 안 되는 상태면 더 하지 않고 `needs-human`", "\"롤백 실패\"",
+        for need in ("`결과: 아직`인 줄만", "`시험:`·`되돌리기:`·`직전 확인:`이 모두 있어야 한다", "`되돌리기:`를 한 번 실행한다",
+                     "무엇이 실패했고 무엇을 되돌렸는지", "되돌리면 안 되는 상태면", "더 하지 않고 `needs-human`", "\"롤백 실패\"",
                      "그 줄 바로 아래 들여 쓴 줄", "하나라도 없으면 하지 않는다", "`직전 확인:`의 명령을 돌려 `예`일 때만 한다", "PR이 향하는 기준 브랜치",
-                     "직전 확인은 명령을 처음 실행하기 전에만 돌린다", "이미 머지된 줄의 시험이나 되돌리기를 잇는 것(2번)이면 돌리지 않는다",
                      "요청이 접수돼 도는 중이면(머지 큐) 끝날 때까지 기다린다", "PR의 검사가 지금도 모두 통과인지도 본다", "명령이 오류를 냈어도 밖의 결과부터 본다",
-                     "이미 만들었으면 다시 만들지 않고, 머지를 이미 요청했으면 다시 요청하지 않고 기다린다", "먼저 머지가 밖에 반영됐는지 본다",
-                     "되돌리는 PR을 만들고 머지하는 것은 이 줄에 적힌 일이라 따로 묻지 않는다",
-                     "그 PR을 되돌리는 PR이 이미 있으면 시험하지 않는다", "그 PR이 머지됐으면 되돌린 것이니 `failed`로 적고 끝낸다",
-                     "머지가 접수돼 도는 중이면 다시 요청하지 않고 끝날 때까지 기다린다", "열려 있기만 하면 `되돌리기:`의 남은 부분(커밋 하나인지 보고 머지)부터 잇는다",
-                     "이 글은 시험이 통과했거나 되돌린 것을 확인해 적을 때만 지운다", "어떤 결과를 쓰든(`needs-decision`, `needs-human` 포함) 그대로 옮겨 적는다",
-                     "시험은 머지된 결과에서 돌린다", "`git switch --detach <머지 커밋>`", "그 배포가 끝났는지도 본다",
-                     "반영을 확인하지 못했으면 시험하지 않고 `needs-decision`으로 끝낸다",
-                     "묻지 않고 하는 줄은 머지된 것만으로 끝난 것이 아니다", "이미 머지돼 있으면 3번과 4번을 건너뛰고",
-                     "가장 최근 결과 하나(자기 결과 파일, 없으면 번호가 가장 큰 `result-N.md`)", "\"아직 되돌리지 않음\"이 남아 있으면 시험을 다시 돌리지 않고 되돌리기부터 잇는다",
-                     "더 앞선 결과는 지난 라운드의 것이니 보지 않는다",
-                     "둘 다 없으면 시험부터 잇는다",
-                     "시험을 돌리기 **전에** 결과 파일에 `RESULT: failed`와 \"시험 결과 모름, 아직 되돌리지 않음\"을 먼저 적어 둔다",
-                     "여기서 끊기면 이어받은 작업자가 되돌린다", "종료 코드 0이 통과다", "실패한 시험을 다시 돌려 통과로 바꾸지 않는다",
+                     "먼저 머지가 밖에 반영됐는지 본다", "그 배포가 끝났는지도 본다",
+                     "되돌리는 PR을 만들고 머지하는 것은 이 줄에 적힌 일이라 따로 묻지 않는다", "머지를 요청했으면 다시 요청하지 않고 끝날 때까지 기다린다",
+                     "시험은 머지된 결과에서 돌린다", "`git switch --detach <머지 커밋>`", "종료 코드 0이 통과다", "실패한 시험을 다시 돌려 통과로 바꾸지 않는다",
+                     "그 머지 커밋을 같은 방법으로 꺼내 `시험:`을 **한 번 더** 돌린다", "통과해야 되돌린 것이다",   # 되돌리는 PR이 머지된 것만으로는 되돌린 것이 아니다
+                     "되돌린 뒤의 시험이 통과하지 못했거나", "그 PR을 되돌리는 PR이 이미 있다", "기준 브랜치가 다르다",
                      "고쳐서 다시 머지하지 않는다"):
             self.assertIn(need, worker)
-        table = self.read("references/dispatch.md").split("## 결과를 받으면")[1].split("## ")[0]
-        self.assertIn("\"롤백 실패\"면 이어 시키지 않고", table)
-        self.assertIn("\"아직 되돌리지 않음\"이면 작업자가 도는지 보고, 멈췄으면 6번대로 되돌리기부터 잇게 한다", table)
+        self.assertIn("\"롤백 실패\"나 \"머지 뒤 확인 필요\"면 이어 시키지 않고", self.read("references/dispatch.md").split("## 결과를 받으면")[1].split("## ")[0])
 
-    def test_a_merged_line_keeps_its_open_result_until_the_test_is_settled(self):
-        """이어 시킬 때 이미 실행한 줄의 `결과:`를 채우라는 말과, 작업자는 `결과: 아직`인 줄만 한다는 말이 부딪치면 남은 되돌리기를 맡길 줄이 없어진다."""
+    def test_an_interrupted_merge_is_never_resumed(self):
+        """머지한 뒤 시험이나 되돌리기를 끝내지 못하고 끊겼으면 어떤 작업자도 잇지 않는다. 사람에게 넘기고 그 프로젝트는 멈춘다."""
+        worker = self.read("references/worker.md").split("## 승인받은 행동")[1].split("## ")[0]
+        for need in ("PR이 이미 머지돼 있으면", "**스스로 잇지 않는다.**", "시험도 되돌리기도 하지 않고 `needs-human`으로 끝낸다", "\"머지 뒤 확인 필요\"",
+                     "명령을 실행하기 **전에** 결과 파일에 `RESULT: needs-human`과 `HUMAN: 머지 뒤 확인 필요. 머지를 시작했고 시험이 끝나지 않았다`를 먼저 적어 둔다",
+                     "여기서부터 끊기면 이 글이 남아 그 프로젝트의 묻지 않는 머지가 멈추고 사람이 본다",
+                     "반영을 확인하지 못했으면 시험하지 않고 먼저 적어 둔 `needs-human` 그대로 끝낸다",
+                     "머지한 뒤 시험이나 되돌리기를 끝내지 못한 줄은 어떤 작업자도 이어받지 않는다"):
+            self.assertIn(need, worker)
+        steps = self.read("references/auto.md").split("## 순서")[1].split("\n## ")[0]
+        for need in ("머지한 뒤에 끊겼으면 **잇게 하지 않는다.**", "다시 머지하지도, 시험을 시키지도, 되돌리게 하지도 않는다",
+                     "사람이 할 일(시험을 돌려 보고 그대로 둘지 되돌릴지 정한다)", "`머지됨, 시험 미확인, 사람에게 넘김`",
+                     "사용자가 답할 때까지 그 프로젝트는 묻지 않고 하지 않는다", "SKILL.md 6단계의 보통 승인으로 적어 시킨다",
+                     "작업자가 아직 돌고 있으면(시험 중이거나 되돌리는 중) 기다린다", "멈췄으면 6번이다"):
+            self.assertIn(need, steps)
+        self.assertIn("묻지 않고 한 머지가 머지된 채 시험이나 되돌리기가 끝나지 않았으면 잇게 하지 않고 [auto.md](references/auto.md#순서) 6번대로 사람에게 넘긴다",
+                      self.read("SKILL.md").split("### 6.")[1])
         resume = self.read("references/dispatch.md").split("## 이어 시키기")[1].split("\n## ")[0]
         self.assertIn("이미 실행했거나 다시 묻는 줄은 `결과:`를 채워 작업자가 다시 하지 않게 한다", resume)
-        for need in ("묻지 않고 하는 줄(아래에 `시험:`이 들여 적힌 줄)은 다르다", "머지됐어도 시험 통과나 되돌린 것을 밖의 결과로 확인하기 전에는 `결과: 아직`으로 둔다",
-                     "채우면 남은 시험과 되돌리기를 맡길 줄이 없어진다"):
-            self.assertIn(need, resume)
-        self.assertIn("결과는 시험 통과나 되돌린 것을 확인한 뒤에만 채운다", self.read("assets/brief.md"))
-        self.assertIn("묻지 않고 하는 머지 줄은 예외다: PR `state`부터 보고, 이미 머지됐으면 멈추지도 철회로 바꾸지도 않고 시험과 되돌리기를 끝내게 한다",
-                      self.read("SKILL.md").split("**승인이 아닌 것:**")[1])   # "잠깐"이 와도 이미 머지된 줄은 철회하지 않는다
-        for doc in ("references/auto.md", "SKILL.md", "references/dispatch.md", "references/worker.md"):   # 끌 때 열린 줄을 철회로 바꾸라는 옛 말이 남지 않았다
-            self.assertNotIn("`철회`로 바꾸고", self.read(doc), doc)
+        self.assertIn("묻지 않고 하는 줄(아래에 `시험:`이 들여 적힌 줄)이 머지된 채 시험이나 되돌리기가 끝나지 않았으면 이어 시키지 않는다", resume)
+        self.assertIn("결과는 작업자가 끝난 뒤 밖의 결과로 확인하고 채운다", self.read("assets/brief.md"))
+        for doc in ("references/auto.md", "SKILL.md", "references/dispatch.md", "references/worker.md", "assets/brief.md", "README.md"):   # 이어 하기 절차의 글이 남지 않았다
+            text = self.read(doc)
+            for gone in ("아직 되돌리지 않음", "되돌리기부터 잇", "시험부터 잇", "result-N.md", "남은 부분", "이어받은 작업자가 되돌린다", "6번대로 잇게", "`철회`로 바꾸고"):
+                self.assertNotIn(gone, text, f"{doc}: {gone}")
+
+    def test_the_marker_the_worker_writes_first_stops_the_project(self):
+        """작업자가 머지 전에 적어 두는 글이 그대로 남으면(머지 뒤에 끊겼다) 그 프로젝트의 다른 묻지 않는 머지가 멈춘다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for name, result in (("pay-fix", "RESULT: needs-human\nHUMAN: 머지 뒤 확인 필요. 머지를 시작했고 시험이 끝나지 않았다\n"), ("nav-fix", None)):
+                folder = home / "tasks" / name
+                folder.mkdir(parents=True)
+                (folder / "brief.md").write_text(f"# {name}\nproject: acme-web\nkind: ship\n", "utf-8")
+                if result:
+                    (folder / "result.md").write_text(result, "utf-8")
+            self.assertEqual(inbox.stopped(home, "acme-web"), ["pay-fix"])
+            self.assertEqual(inbox.stopped(home, "demo-api"), [])
 
     def test_everything_but_the_merge_is_asked(self):
         always = self.read("references/auto.md").split("## 켜져 있어도 묻는 것")[1]
