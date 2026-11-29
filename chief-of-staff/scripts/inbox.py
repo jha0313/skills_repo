@@ -106,7 +106,7 @@ def read_result(text):
     return out
 
 
-def load_task(folder, today, warn):
+def load_task(folder, today, warn, receipts_from=None):
     """(그룹, 사람 차례인가, 막혔나, 한 줄 설명)을 정한다."""
     task = {"id": short(folder.name, 60), "project": "?", "kind": "?", "due": None, "human": False, "stuck": False}
 
@@ -135,7 +135,9 @@ def load_task(folder, today, warn):
     checked = head.get("checked", "")
     fresh = bool(mark) and (checked == mark or checked.startswith(mark + " "))
     direct = fresh and checked.startswith(mark + " 직접 확인: ") and has_receipt(checked[len(mark + " 직접 확인: "):])
-    missing = state == "done" and not has_receipt(result.get("EVIDENCE", "")) and not direct
+    started = days_until(head.get("started", ""), receipts_from) if receipts_from is not None else None
+    legacy = started is not None and started < 0
+    missing = state == "done" and not legacy and not has_receipt(result.get("EVIDENCE", "")) and not direct
     flag = "근거 없음: " if missing else ""
 
     if head.get("closed"):
@@ -153,6 +155,8 @@ def load_task(folder, today, warn):
     if missing:
         why = "EVIDENCE가 비어 있음" if not result.get("EVIDENCE") else "EVIDENCE에 명령 → 종료 코드(또는 통과 수)가 없음"
         return put("내 차례", f"근거 없음: {why}. 직접 확인 필요, 지문 {mark}", stuck=True)
+    if state == "done" and legacy and not result.get("EVIDENCE"):
+        return put("내 차례", "done이라는데 EVIDENCE가 비어 있음. 완료로 치지 않음", stuck=True)
     if state == "done":
         label = "확인됨" if fresh else f"{'확인 뒤 결과가 바뀜' if checked else '확인 전(작업자의 말)'}, 지문 {mark}"
         return put("읽을 것", f"{label}: {short(result.get('SUMMARY')) or '요약 없음'}")
@@ -172,6 +176,15 @@ def line_of(item):
 
 def board(home, today):
     warn, tasks = [], []
+    receipts_from = None
+    cutoff = read(home / "receipts-from")
+    if cutoff is not None:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cutoff.strip()):
+                raise ValueError
+            receipts_from = datetime.date.fromisoformat(cutoff.strip())
+        except ValueError:
+            warn.append("receipts-from 날짜를 읽지 못함. 모든 작업에 영수증 검사 적용")
     lessons = read(home / "lessons.md")
     count = sum(bool(line.strip()) and not line.lstrip().startswith("#") for line in (lessons or "").splitlines())
     if count > LESSONS_MAX:
@@ -180,7 +193,7 @@ def board(home, today):
     root = home / "tasks"
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         if folder.is_dir() and not folder.name.startswith("."):
-            tasks.append(load_task(folder, today, warn))
+            tasks.append(load_task(folder, today, warn, receipts_from))
     open_tasks = [t for t in tasks if t["group"] != "끝남"]
 
     dated = []

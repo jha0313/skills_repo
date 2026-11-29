@@ -215,6 +215,40 @@ class BrokenResults(Base):
 
 
 class Verification(Base):
+    def test_receipts_before_cutoff_keep_previous_checked_and_closed_states(self):
+        (self.home / "receipts-from").write_text("2026-01-18\n", "utf-8")
+        result = "RESULT: done\nSUMMARY: 예전 작업\nEVIDENCE: 로그 확인\n"
+        mark = hashlib.sha256(result.encode()).hexdigest()[:8]
+        for tid, head in (("checked", {"checked": f"{mark} 로그 확인"}),
+                          ("closed", {"checked": f"{mark} 로그 확인", "closed": "2026-01-17 받아들임"}),
+                          ("unchecked", {})):
+            self.task(tid, result, started="2026-01-17 23:59", **head)
+        self.task("empty", "RESULT: done\nEVIDENCE:\n", started="2026-01-17")
+        self.assertNotIn("근거 없음", self.board())
+        self.assertIn("checked · acme-web/run · 확인됨: 예전 작업", self.section("읽을 것"))
+        self.assertIn("확인 전(작업자의 말)", self.section("읽을 것"))
+        self.assertEqual(self.order("끝남"), ["closed"])
+        self.assertNotIn("확인 기록 없음", self.section("끝남"))
+        self.assertIn("EVIDENCE가 비어 있음", self.section("내 차례"))
+
+    def test_receipts_on_after_cutoff_or_unknown_started_are_checked(self):
+        (self.home / "receipts-from").write_text("2026-01-18\n", "utf-8")
+        result = "RESULT: done\nEVIDENCE: 통과했다\n"
+        mark = hashlib.sha256(result.encode()).hexdigest()[:8]
+        for n, started in enumerate(("2026-01-18", "2026-01-19 09:00", "", "모름", "2026-02-30")):
+            self.task(f"new-{n}", result, started=started, checked=f"{mark} 로그 확인")
+        self.assertEqual(len(self.order("내 차례")), 5)
+        self.assertEqual(self.order("읽을 것"), [])
+        self.assertEqual(self.section("내 차례").count("근거 없음"), 5)
+
+    def test_receipts_without_cutoff_or_with_invalid_cutoff_apply_to_old_tasks(self):
+        result = "RESULT: done\nEVIDENCE: 통과했다\n"
+        self.task("old", result, started="2000-01-01")
+        self.assertIn("근거 없음", self.section("내 차례"))
+        for invalid in ("", "모름", "2026-02-30", "20260118"):
+            (self.home / "receipts-from").write_text(invalid, "utf-8")
+            self.assertIn("근거 없음", self.section("내 차례"))
+
     def test_receipt_requires_a_command_arrow_and_numeric_result(self):
         for n, evidence in enumerate(("make test → 종료 코드 0", "make test → exit code: 0",
                                       "make test → 12 passed", "make test → 통과 12개",
