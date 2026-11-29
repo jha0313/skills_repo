@@ -988,6 +988,17 @@ class AutoDocs(unittest.TestCase):
     def read(self, name):
         return (SKILL / name).read_text("utf-8")
 
+    def test_what_is_trusted_and_what_is_out_of_reach(self):
+        """믿는 것, 스킬이 막지 못하는 것, 처음 켜는 방법이 첫 화면과 auto.md 첫머리에 있다."""
+        first = "\n".join(self.read("SKILL.md").splitlines()[:22])
+        top = self.read("references/auto.md").split("## 켜는 곳은 하나")[0]
+        for text in (first, top):
+            for need in ("`projects.md`", "`decisions.md`", "판정과 실행 사이에", "PATH", "브랜치 보호와 CI가 막는다",
+                         "CI와 브랜치 보호가 있는 프로젝트 하나에 `merge`만 켠다"):
+                self.assertIn(need, text)
+        self.assertIn("작업자가 결과나 시험 근거를 속이는 것", top)
+        self.assertIn("작업자가 속인 결과", first)
+
     def test_asking_is_still_the_default(self):
         step6 = self.read("SKILL.md").split("### 6.")[1].split("### 7.")[0]
         self.assertIn("머지, 게시·배포, 삭제, 외부 전송은 **매번** 묻는다", step6)
