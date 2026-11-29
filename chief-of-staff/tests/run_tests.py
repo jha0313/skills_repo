@@ -590,6 +590,20 @@ class Auto(Base):
         self.state(rule=RULE + "- 2026-01-12 09:00 demo-api 규칙 끔() | 원문: \"다 꺼\"\n")   # 다른 프로젝트를 끈 말
         self.yes(self.gate())
 
+    def test_an_opened_comment_does_not_hide_a_turn_off(self):
+        """원문 속의 `<!--` 하나가 그 아래의 끈 줄이나 철회를 가리면 안 된다. 켜는 줄과 승인만 읽지 않는다."""
+        quoted = "- 2026-01-11 09:00 acme-web/pay-fix 결정 | 물음: 문서 | 원문: \"HTML 주석은 <!-- 로 시작한다\"\n"
+        self.state(rule=RULE + quoted)
+        self.yes(self.gate())
+        self.state(rule=RULE + quoted + "- 2026-01-12 09:00 acme-web 규칙 끔() | 원문: \"다 꺼\"\n")
+        self.no("켜짐", self.gate())
+        on = {"row": ROW.replace("merge, deploy", "words"), "rule": RULE.replace("merge·deploy", "words")}
+        asked = f"- 2026-01-17 14:32 acme-web/pay-fix 승인(merge) | 물음: PR #12(head {HEAD[:7]})를 main에 머지 | 원문: \"응 머지해\" | 사용: 실패\n"
+        self.state(on["row"], on["rule"] + asked + quoted.replace("01-11", "01-17") + "- 2026-01-17 15:00 acme-web/pay-fix 철회 | 원문: \"잠깐\"\n")
+        self.no("지난 승인", self.gate(basis="yes", approved=HEAD))
+        self.state(rule=quoted + RULE)   # 열린 주석 아래의 켠 줄은 읽지 않는다
+        self.no("켜짐", self.gate())
+
     def test_unreadable_rows_are_off(self):
         cut = "| acme-web | 2026-01-10 | merge, deploy |\n"   # 중간에 끊긴 줄
         for row in (ROW.replace("merge, deploy", "merge, delete"), ROW.replace("2026-01-10", "지난주"), ROW + ROW,

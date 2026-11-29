@@ -30,9 +30,12 @@ DONE_SHOWN = 10
 
 
 def clean(raw, mark=""):
-    """바이트 → 글. 주석은 지우고 그 자리에 mark를 남긴다. mark를 주면(권한을 읽는 파일) 닫히지 않은 주석은 끝까지 주석으로 본다."""
+    """바이트 → 글. 주석은 지우고 그 자리에 mark를 남긴다. mark를 주면(권한을 읽는 파일) 닫히지 않은 주석 아래는 줄마다 mark를 붙인다.
+    글은 남기니 그 아래의 끈 줄과 철회는 읽히고, mark가 붙은 줄이라 켜는 줄·승인·표로는 읽히지 않는다."""
     text = raw.decode("utf-8-sig", "replace").replace(CUT, BAD)
-    return re.sub(r"<!--.*?(?:-->|\Z)" if mark else r"<!--.*?-->", lambda m: mark + "\n" * m[0].count("\n"), text, flags=re.S)
+    text = re.sub(r"<!--.*?-->", lambda m: mark + "\n" * m[0].count("\n"), text, flags=re.S)
+    head, opened, tail = text.partition("<!--") if mark else (text, "", "")
+    return head + (mark + tail.replace("\n", "\n" + mark) if opened else "")
 
 
 def read(path, mark=""):
