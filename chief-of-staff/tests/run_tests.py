@@ -1431,5 +1431,119 @@ class RoutingDocs(unittest.TestCase):
                 self.assertIsNone(re.search(r"claude-[a-z]+-\d|gpt-\d|\b(?:fable|opus|sonnet|haiku) \d", path.read_text("utf-8"), re.I), path.name)
 
 
+class ArtifactDecisions(Base):
+    """HTML 주입·검사와 게시 훅의 회귀 시험. 네트워크나 게시 없음."""
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/artifact_decisions.py"), *map(str, args)],
+                              capture_output=True, text=True, timeout=30)
+
+    def injected(self, page=None, decisions=None):
+        page = page or '<!doctype html><html><head><title>Demo</title></head><body><section id="topic"><div>내용</div></section></body></html>'
+        self.page = self.home / "page.html"
+        self.data = self.home / "decisions.json"
+        self.page.write_text(page, encoding="utf-8")
+        self.data.write_text(json.dumps(decisions if decisions is not None else [
+            {"id": "start", "question": "시작할까요?", "recommend": "예", "anchor": "topic"},
+            {"id": "later", "question": "내일 할까요?"}], ensure_ascii=False), encoding="utf-8")
+        p = self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return self.page.read_text("utf-8")
+
+    def test_inject_count_anchor_and_idempotence(self):
+        text = self.injected()
+        self.assertEqual(text.count('data-decision-id="'), 2)
+        self.assertIn('</div></section><!-- chief:decision-kit:start -->', text)
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+        self.assertEqual(self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo").returncode, 0)
+        self.assertEqual(self.page.read_text("utf-8"), text)
+
+    def test_utf8_is_declared_before_inline_assets(self):
+        text = self.injected()
+        self.assertLess(text.index('<meta charset="utf-8">'), text.index('<style'))
+
+    def test_required_parts_fail_closed(self):
+        good = self.injected()
+        for bad in (good.replace('<meta name="chief:decisions" content="2">', ''),
+                    good.replace('content="2"', 'content="3"'),
+                    good.replace('data-decision-action="예"', 'data-missing="예"', 1),
+                    good.replace('data-decision-action="아니오"', 'data-missing="아니오"', 1),
+                    good.replace('maxlength="500"', 'maxlength="900"', 1),
+                    good.replace('data-decision-action="메모"', 'data-missing="메모"', 1),
+                    good.replace('data-decision-id="later"', 'data-decision-id="start"'),
+                    good.replace('시작할까요?', '다른 질문인가요?'),
+                    good.replace('id="chief-decision-script"', 'id="missing-script"')):
+            with self.subTest(bad=bad[:60]):
+                self.page.write_text(bad, "utf-8")
+                p = self.cli("check", self.page)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("inject", p.stderr)
+
+    def test_zero_declaration_markers_and_reason(self):
+        self.page = self.home / "page.html"
+        for marker in ("정할 것", "결정 필요", "물을 것", "승인할까요"):
+            self.page.write_text(f'<meta name="chief:decisions" content="0"><p>{marker}</p>', "utf-8")
+            self.assertNotEqual(self.cli("check", self.page).returncode, 0)
+        self.page.write_text('<meta name="chief:decisions" content="0"><meta name="chief:decisions-none" content="읽기 전용 인용 보고서"><p>결정 필요라는 인용</p>', "utf-8")
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+        self.page.write_text('<meta name="chief:decisions" content="0"><script>const s="정할 것";</script><p>완료 보고</p>', "utf-8")
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+
+    def test_bare_text_and_inert_template_cannot_hide_decisions(self):
+        self.page = self.home / "bare.html"
+        self.page.write_text('<meta name="chief:decisions" content="0">결정 필요', "utf-8")
+        self.assertNotEqual(self.cli("check", self.page).returncode, 0)
+        self.page.write_text('<template><meta name="chief:decisions" content="0"></template><p>보고서</p>', "utf-8")
+        self.assertNotEqual(self.cli("check", self.page).returncode, 0)
+
+    def test_output_file_preserves_original_and_updates_decision_set(self):
+        first = self.injected()
+        self.data.write_text('[{"id":"new","question":"새 질문?"}]', "utf-8")
+        output = self.home / "published.html"
+        p = self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo", "--out", output)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.page.read_text("utf-8"), first)
+        newer = output.read_text("utf-8")
+        self.assertEqual(newer.count('data-decision-id="'), 1)
+        self.assertNotIn('data-decision-id="start"', newer)
+        self.assertEqual(self.cli("check", output).returncode, 0)
+
+    def test_input_escaping_and_invalid_data(self):
+        text = self.injected(decisions=[{"id": "safe", "question": '<script>bad()</script> & "?', "recommend": '<img src=x onerror=bad()>'}])
+        self.assertIn('&lt;script&gt;bad()&lt;/script&gt;', text)
+        self.assertNotIn('<img src=x', text)
+        for data in ([{"id": "dup", "question": "?"}] * 2, [{"id": "bad id", "question": "?"}],
+                     [{"id": "ok", "question": "?", "anchor": "absent"}], {"id": "wrong"}):
+            self.data.write_text(json.dumps(data), "utf-8")
+            before = self.page.read_text("utf-8")
+            self.assertNotEqual(self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo").returncode, 0)
+            self.assertEqual(self.page.read_text("utf-8"), before)
+
+    def hook(self, name="Artifact", **args):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "hooks/artifact_decisions_hook.py")],
+                              input=json.dumps({"tool_name": name, "tool_input": args, "cwd": str(self.home)}),
+                              capture_output=True, text=True, timeout=30)
+
+    def test_hook_blocks_publish_and_passes_unrelated_calls(self):
+        self.injected()
+        self.assertEqual(self.hook(file_path="page.html").returncode, 0)
+        self.page.write_text('<p>정할 것</p>', "utf-8")
+        blocked = self.hook(action="publish", file_path="page.html")
+        self.assertEqual(blocked.returncode, 2)
+        self.assertIn("inject", blocked.stderr)
+        for args in ({"name": "Read", "file_path": "page.html"},
+                     {"file_path": "page.html", "asset": True},
+                     {"file_path": "page.html", "action": "list"},
+                     {"file_path": "file.png"}):
+            self.assertEqual(self.hook(**args).returncode, 0, args)
+        self.assertEqual(self.hook(file_path="missing.html").returncode, 2)
+
+    def test_script_uses_only_text_for_memos(self):
+        js = (SKILL / "assets/decision-kit/decision-kit.js").read_text("utf-8")
+        for unsafe in (".innerHTML", ".outerHTML", "insertAdjacentHTML", "eval(", "confirm(", "alert("):
+            self.assertNotIn(unsafe, js)
+        for required in ("textContent", "canSendToClaude", "sendToClaude", "anchorFor", "clipboard.writeText", "TextEncoder", "4096"):
+            self.assertIn(required, js)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

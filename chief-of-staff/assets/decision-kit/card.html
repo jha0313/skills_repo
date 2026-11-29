@@ -1,0 +1,15 @@
+<section class="chief-dk-card" id="chief-decision-$id" data-decision-id="$id" data-decision-fp="$fp" data-decision-page="$page" aria-labelledby="chief-question-$id">
+  <h3 class="chief-dk-question" id="chief-question-$id" data-decision-question>$question</h3>
+  $recommend
+  <p class="chief-dk-fingerprint">결정 ID: $id · 지문 <code data-decision-fingerprint>$fp</code></p>
+  <div class="chief-dk-actions">
+    <button type="button" data-decision-action="예" aria-pressed="false">예</button>
+    <button type="button" data-decision-action="아니오" aria-pressed="false">아니오</button>
+    <label><input type="checkbox" data-decision-select> 묶어서 보내기</label>
+    <label>묶음 답 <select data-decision-choice><option value="">고르세요</option><option>예</option><option>아니오</option><option>메모</option></select></label>
+  </div>
+  <label class="chief-dk-memo">메모 (500자)<textarea data-decision-memo maxlength="500" rows="2" placeholder="의견이나 다른 선택을 적어 주세요"></textarea></label>
+  <button type="button" data-decision-action="메모">메모 보내기</button>
+  <p class="chief-dk-status" data-decision-status role="status" aria-live="polite">아직 보내지 않았어요.</p>
+  <pre class="chief-dk-copy" data-decision-copy hidden></pre>
+</section>
