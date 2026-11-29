@@ -44,6 +44,35 @@ Python 3.11 이상과 git이 필요하다. PR 작업에는 로그인된 `gh`가 
           한 번 머지했고, 밖에서 MERGED를 확인했습니다.
 ```
 
+## Artifact 결정 카드
+
+사용자 결정이 든 Artifact는 [결정 키트](references/artifact-decisions.md)로 예·아니오·메모 보내기 카드를 만들고 검사한 뒤 게시한다. 작업자는 `page.html`과 `decisions.json`을 함께 낸다. 질문별 지문과 원문 답을 남기며, 묶음 전송과 복사 대안도 제공한다.
+
+```bash
+python3 -I chief-of-staff/scripts/artifact_decisions.py inject page.html \
+  --decisions decisions.json --name '개선 지도' --out publish.html
+python3 -I chief-of-staff/scripts/artifact_decisions.py check publish.html
+```
+
+아래 조각을 Claude Code 설정에 병합한다. `/absolute/path/to/chief-of-staff`를 설치한 스킬 폴더로 바꾼다. 자동 설치하지 않는다.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Artifact",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 -I \"/absolute/path/to/chief-of-staff/hooks/artifact_decisions_hook.py\"",
+        "timeout": 30
+      }]
+    }]
+  }
+}
+```
+
+이 훅을 설치한 Claude Code의 Artifact HTML 게시만 결정 선언을 강제한다. 아래 “강제하지 못한다”는 역할·승인 전체에 대한 한계이며 이 구조 검사와 구분한다. 다른 호스트·게시 경로에는 `check`를 직접 실행해야 한다. 실제 전송에는 게시 시 comments capability와 받을 chief 세션이 필요하다. 지원하지 않으면 답을 복사해 붙여 넣는다. 예·아니오는 그 질문의 답이며 다른 실행의 승인이 아니다.
+
 ## 보고판
 
 ```bash

@@ -5,6 +5,7 @@
 ## 모든 작업
 
 - 작업 공간의 `AGENTS.md`·`CLAUDE.md` 같은 프로젝트 규칙을 따른다.
+- 사용자 결정이 든 Artifact의 `page.html`을 만들 때는 `decisions.json`을 함께 내고 [결정 키트](artifact-decisions.md)로 카드를 넣어 `artifact_decisions.py check`를 통과시킨다. 카드의 예·아니오는 그 질문의 답일 뿐 다른 실행의 승인이 아니다.
 - 물을 것은 사용자가 아니라 result에 남긴다. 고를 것이 생기면 `needs-decision`, 로그인이나 허용 창처럼 사람 손이 필요하면 `needs-human`.
 - 사용자 의도, 결정 기록, 승인받은 행동에 있는 것만 한다. 눈에 띈 다른 문제는 고치지 말고 FOLLOWUPS에 남긴다.
 - 머지·게시·배포·발송·삭제는 brief의 `승인받은 행동`에 적힌 것만 [아래](#승인받은-행동)대로 한다. 적혀 있지 않으면 그 앞에서 `needs-decision`으로 끝내고, 실행할 명령과 정확한 대상(커밋·해시·경로), 무엇이 어디로 나가는지 적는다.

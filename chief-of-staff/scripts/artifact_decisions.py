@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Artifact 결정 카드 inject/check. 표준 라이브러리, 로컬 파일만 사용한다."""
+import argparse
+from dataclasses import dataclass, field
+import hashlib
+import html
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import shlex
+from string import Template
+import sys
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets/decision-kit"
+START = "<!-- chief:decision-kit:start -->"
+END = "<!-- chief:decision-kit:end -->"
+VOID = set("area base br col embed hr img input link meta param source track wbr".split())
+SKIP = {"head", "script", "style", "template"}
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
+
+
+@dataclass
+class Node:
+    tag: str
+    attrs: dict
+    start: int
+    opened: int
+    end: int
+    parent: object = None
+    children: list = field(default_factory=list)
+
+    def inside(self, ancestor):
+        n = self.parent
+        while n:
+            if n is ancestor:
+                return True
+            n = n.parent
+        return False
+
+    def text(self):
+        return "".join(c if isinstance(c, str) else c.text() for c in self.children if isinstance(c, str) or c.tag not in SKIP)
+
+
+class Page(HTMLParser):
+    """소스 위치를 보존해 원본 페이지의 서식과 스크립트를 유지한다."""
+    def __init__(self, source):
+        super().__init__(convert_charrefs=True)
+        self.source, self.nodes, self.stack, self.loose_text = source, [], [], []
+        self.lines = [0]
+        self.lines.extend(m.end() for m in re.finditer("\n", source))
+        self.feed(source)
+        self.close()
+
+    def source_pos(self):
+        line, col = self.getpos()
+        return self.lines[line - 1] + col
+
+    def handle_starttag(self, tag, attrs):
+        pos = self.source_pos()
+        n = Node(tag, dict(attrs), pos, pos + len(self.get_starttag_text()), len(self.source), self.stack[-1] if self.stack else None)
+        if n.parent:
+            n.parent.children.append(n)
+        self.nodes.append(n)
+        if tag not in VOID:
+            self.stack.append(n)
+        else:
+            n.end = n.opened
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in VOID:
+            self.stack.pop().end = self.source_pos() + len(self.get_starttag_text())
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i].tag == tag:
+                end = self.source.find(">", self.source_pos()) + 1
+                for n in self.stack[i:]:
+                    n.end = end
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        if self.stack:
+            self.stack[-1].children.append(data)
+        else:
+            self.loose_text.append(data)
+
+
+def fingerprint(question):
+    return hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
+
+
+def owned(content):
+    return START + content + END
+
+
+def remove_kit(source):
+    if source.count(START) != source.count(END):
+        raise ValueError("키트 경계 주석이 깨졌습니다. 원본 페이지로 다시 inject 하세요")
+    source = re.sub(re.escape(START) + r".*?" + re.escape(END), "", source, flags=re.S)
+    spans = [(n.start, n.end) for n in Page(source).nodes if n.tag == "meta" and n.attrs.get("name") == "chief:decisions"]
+    for a, b in reversed(spans):
+        source = source[:a] + source[b:]
+    return source
+
+
+def validate(decisions, name):
+    if not isinstance(name, str) or not name.strip() or re.search(r"[\x00-\x1f\x7f]", name):
+        raise ValueError("페이지 이름은 비어 있지 않은 한 줄이어야 합니다")
+    if not isinstance(decisions, list):
+        raise ValueError("decisions.json은 배열이어야 합니다")
+    seen = set()
+    for d in decisions:
+        if not isinstance(d, dict) or not isinstance(d.get("id"), str) or not ID.fullmatch(d["id"]):
+            raise ValueError("결정 id는 영문·숫자로 시작하는 영문·숫자·_·- 80자 이내여야 합니다")
+        if d["id"] in seen:
+            raise ValueError("결정 id 중복: " + d["id"])
+        seen.add(d["id"])
+        if not isinstance(d.get("question"), str) or not d["question"].strip() or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", d["question"]):
+            raise ValueError("결정마다 비어 있지 않은 question이 필요합니다")
+        for key in ("recommend", "anchor"):
+            if key in d and not isinstance(d[key], str):
+                raise ValueError(key + "는 문자열이어야 합니다")
+        if d.get("anchor") and not d["anchor"].strip():
+            raise ValueError("anchor가 비었습니다")
+
+
+def inject(source, decisions, name):
+    validate(decisions, name)
+    source = remove_kit(source)
+    page = Page(source)
+    template = Template((ASSETS / "card.html").read_text("utf-8"))
+    inserts = {}
+
+    def add(pos, content):
+        inserts[pos] = inserts.get(pos, "") + owned(content)
+
+    head = next((n.opened for n in page.nodes if n.tag == "head"), 0)
+    body = next((n.opened for n in page.nodes if n.tag == "body"), head)
+    add(head, f'<meta charset="utf-8"><meta name="chief:decisions" content="{len(decisions)}"><style id="chief-decision-style">' + (ASSETS / "decision-kit.css").read_text("utf-8") + "</style>")
+    top, links = [], []
+    for d in decisions:
+        esc = lambda value: html.escape(value, quote=True)
+        card = template.substitute(id=d["id"], page=esc(name), fp=fingerprint(d["question"]), question=esc(d["question"]),
+                                   recommend='<p class="chief-dk-recommend">추천: ' + esc(d["recommend"]) + '</p>' if d.get("recommend") else '')
+        card = card.replace('class="chief-dk-card"', 'class="chief-dk chief-dk-card"', 1)
+        links.append(f'<a href="#chief-decision-{d["id"]}">{esc(d["id"])}</a>')
+        if d.get("anchor"):
+            anchors = [n for n in page.nodes if n.attrs.get("id") == d["anchor"]]
+            if len(anchors) != 1 or anchors[0].tag in SKIP | VOID or any(n.tag in SKIP and anchors[0].inside(n) for n in page.nodes):
+                raise ValueError("anchor는 본문의 고유한 컨테이너 id여야 합니다: " + d["anchor"])
+            add(anchors[0].end, card)
+        else:
+            top.append(card)
+    add(body, '<aside class="chief-dk chief-dk-banner" id="chief-decision-banner">'
+        f'<strong>결정 {len(decisions)}개</strong> · <a href="#chief-decisions">정할 것 묶음으로</a>'
+        '<p>예·아니오는 해당 질문의 답이에요. 다른 실행의 승인으로 넓혀 쓰지 않아요. 프로젝트·출처 등 다른 선택은 메모로 적어 주세요.</p>'
+        '<p data-decision-how role="status">전송 경로를 확인하는 중이에요.</p>'
+        '<button type="button" data-decision-batch>고른 것 모두 보내기</button><p data-decision-batch-status role="status"></p>'
+        '<pre class="chief-dk-copy" data-decision-batch-copy hidden></pre></aside>'
+        '<section class="chief-dk chief-dk-group" id="chief-decisions"><h2>정할 것</h2><nav aria-label="결정 목록">' + "".join(links) + '</nav>'
+        + "".join(top) + '</section>')
+    end = next((n.end - len("</body>") for n in page.nodes if n.tag == "body"), len(source))
+    # getpos on the closing tag, including whitespace before its >.
+    if any(n.tag == "body" for n in page.nodes):
+        end = source.rfind("</", 0, next(n.end for n in page.nodes if n.tag == "body"))
+    add(end, '<script id="chief-decision-script">' + (ASSETS / "decision-kit.js").read_text("utf-8") + '</script>')
+    for pos, content in sorted(inserts.items(), reverse=True):
+        source = source[:pos] + content + source[pos:]
+    return source
+
+
+def check(source):
+    page, errors = Page(source), []
+    page.nodes = [n for n in page.nodes if n.tag != "template" and not any(a.tag == "template" and n.inside(a) for a in page.nodes)]
+    metas = [n for n in page.nodes if n.tag == "meta" and n.attrs.get("name") == "chief:decisions"]
+    if len(metas) != 1 or not re.fullmatch(r"0|[1-9][0-9]*", metas[0].attrs.get("content", "") or ""):
+        return ["chief:decisions 선언은 0 이상의 정수로 정확히 하나 필요합니다"]
+    count = int(metas[0].attrs["content"])
+    cards = [n for n in page.nodes if "data-decision-id" in n.attrs]
+    if len(cards) != count or len({n.attrs["data-decision-id"] for n in cards}) != count:
+        errors.append(f"선언 {count}개와 고유 카드 {len(cards)}개의 수가 다르거나 id가 중복입니다")
+    for card in cards:
+        label = card.attrs.get("data-decision-id", "")
+        nodes = [n for n in page.nodes if n.inside(card)]
+        question = [n for n in nodes if "data-decision-question" in n.attrs]
+        fp = card.attrs.get("data-decision-fp", "")
+        if not ID.fullmatch(label or "") or not card.attrs.get("data-decision-page"):
+            errors.append(f"카드 {label}: id 또는 페이지 이름 누락")
+        if len(question) != 1 or not question[0].text().strip() or fp != fingerprint(question[0].text()):
+            errors.append(f"카드 {label}: 질문과 sha256 지문이 다릅니다")
+        if not any("data-decision-fingerprint" in n.attrs and n.text() == fp for n in nodes):
+            errors.append(f"카드 {label}: 표시할 지문 누락")
+        for action in ("예", "아니오", "메모"):
+            if not any(n.tag == "button" and n.attrs.get("data-decision-action") == action and "disabled" not in n.attrs and action in n.text() for n in nodes):
+                errors.append(f"카드 {label}: {action} 보내기 단추 누락")
+        if not any(n.tag == "textarea" and "data-decision-memo" in n.attrs and n.attrs.get("maxlength") == "500" for n in nodes):
+            errors.append(f"카드 {label}: 메모 입력(500자) 누락")
+        if not any("data-decision-status" in n.attrs for n in nodes):
+            errors.append(f"카드 {label}: 상태 줄 누락")
+    if count:
+        scripts = [n for n in page.nodes if n.tag == "script" and n.attrs.get("id") == "chief-decision-script" and "src" not in n.attrs]
+        if len(scripts) != 1 or scripts[0].text() != (ASSETS / "decision-kit.js").read_text("utf-8"):
+            errors.append("정식 키트 스크립트가 없거나 바뀌었습니다")
+    else:
+        stripped = remove_kit(source)
+        p = Page(stripped)
+        text = " ".join(p.loose_text + [n.text() for n in p.nodes if n.parent is None and n.tag not in SKIP])
+        reason = any(n.tag == "meta" and n.attrs.get("name") == "chief:decisions-none" and (n.attrs.get("content") or "").strip() for n in page.nodes)
+        if re.search(r"정할\s*것|결정\s*필요|물을\s*것|승인할까요", text) and not reason:
+            errors.append("선언은 0이지만 본문에 결정 표지가 있습니다. 카드를 넣거나 decisions-none에 실제로 없는 까닭을 적으세요")
+    return errors
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    subs = ap.add_subparsers(dest="command", required=True)
+    ins = subs.add_parser("inject")
+    ins.add_argument("page", type=Path)
+    ins.add_argument("--decisions", required=True, type=Path)
+    ins.add_argument("--name", required=True)
+    ins.add_argument("--out", type=Path)
+    chk = subs.add_parser("check")
+    chk.add_argument("page", type=Path)
+    args = ap.parse_args()
+    fix = ["python3", "-I", str(Path(__file__).resolve()), "inject", str(args.page), "--decisions", "decisions.json", "--name", "페이지 이름"]
+    try:
+        source = args.page.read_text("utf-8")
+        if args.command == "inject":
+            source = inject(source, json.loads(args.decisions.read_text("utf-8")), args.name)
+        errors = check(source)
+        if errors:
+            for error in errors:
+                print("실패: " + error, file=sys.stderr)
+            print("고치기: " + shlex.join(fix), file=sys.stderr)
+            return 1
+        if args.command == "inject":
+            (args.out or args.page).write_text(source, "utf-8")
+        print("통과: " + str((args.out or args.page) if args.command == "inject" else args.page))
+        return 0
+    except (OSError, ValueError) as exc:
+        print("실패: " + str(exc), file=sys.stderr)
+        print("고치기: " + shlex.join(fix), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

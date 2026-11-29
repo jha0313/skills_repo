@@ -1,0 +1,34 @@
+.chief-dk {
+  --dk-bg: #f7f9fc; --dk-card: #fff; --dk-ink: #192b40; --dk-muted: #465970;
+  --dk-line: #a4b2c3; --dk-accent: #145dc0; --dk-selected: #e5efff;
+  color-scheme: light dark; color: var(--dk-ink); font: 16px/1.6 system-ui, sans-serif;
+  box-sizing: border-box; overflow-wrap: anywhere;
+}
+@media (prefers-color-scheme: dark) {
+  .chief-dk { --dk-bg: #14202f; --dk-card: #1c2b3d; --dk-ink: #edf3ff;
+    --dk-muted: #bbcbe0; --dk-line: #647d99; --dk-accent: #9fc9ff; --dk-selected: #29466b; }
+}
+.chief-dk.chief-dk-banner, .chief-dk.chief-dk-group, .chief-dk .chief-dk-card, .chief-dk.chief-dk-card {
+  display: block; margin: 16px 0; padding: 20px; border: 1px solid var(--dk-line);
+  border-radius: 12px; background: var(--dk-bg); min-width: 0;
+}
+.chief-dk .chief-dk-card, .chief-dk.chief-dk-card { background: var(--dk-card); }
+.chief-dk h2, .chief-dk h3, .chief-dk p { color: var(--dk-ink); margin: 0 0 12px; }
+.chief-dk h2 { font-size: 1.3em; } .chief-dk h3 { font-size: 1.1em; }
+.chief-dk .chief-dk-fingerprint, .chief-dk .chief-dk-recommend { color: var(--dk-muted); font-size: .9em; }
+.chief-dk a { color: var(--dk-accent); }
+.chief-dk .chief-dk-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+.chief-dk button, .chief-dk select, .chief-dk textarea {
+  box-sizing: border-box; font: inherit; color: var(--dk-ink); background: var(--dk-card);
+  border: 1px solid var(--dk-line); border-radius: 6px; padding: 8px 12px; max-width: 100%;
+}
+.chief-dk button { cursor: pointer; min-height: 44px; }
+.chief-dk button[aria-pressed="true"] { background: var(--dk-selected); border-color: var(--dk-accent); }
+.chief-dk button:disabled { opacity: .6; cursor: wait; }
+.chief-dk :focus-visible { outline: 3px solid var(--dk-accent); outline-offset: 3px; }
+.chief-dk .chief-dk-memo { display: block; margin-bottom: 10px; }
+.chief-dk textarea { display: block; width: 100%; resize: vertical; }
+.chief-dk .chief-dk-status { margin: 12px 0 0; }
+.chief-dk .chief-dk-copy { white-space: pre-wrap; user-select: all; padding: 12px; background: var(--dk-selected); color: var(--dk-ink); }
+.chief-dk [hidden] { display: none; }
+.chief-dk nav { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; }
