@@ -61,11 +61,11 @@ python3 -I <스킬>/scripts/route.py --kind <ship|run|scout> --risky <yes|no> --
 
 빠듯하면 일이 다른 곳으로 가서 속도가 떨어지고, 속도가 떨어지면 다시 돌아온다. 그래서 한 번의 판정을 오래 쓰지 않는다.
 
-5번의 숫자는 정한 값이다. 3번과 4번은 Codex 사용량을 읽어야 돌고, 그 값은 Codex 작업자를 띄워야 생기고 24시간이 지나면 모름이 된다. 한 번도 보내지 않으면 값이 없어 계속 보내지 않게 된다. 10건은 작업자를 하루 네댓에서 열 개 띄울 때 하루 이틀 치라 하루의 쏠림에는 돌지 않고 한 주 안에는 여러 번 돈다. 2건은 그 사이에 Codex 값이 이어질 만큼이고, Claude가 남을 때 일을 떠넘길 만큼은 아니다. 10건이 차기 전에는 돌지 않는다. 독립 리뷰(`--other-eyes`)는 세지 않는다. 리뷰만 Codex로 가는 것도 기운 것이다.
+5번의 숫자는 정한 값이다. 3번과 4번은 Codex 사용량을 읽어야 돌고, 그 값은 Codex 작업자를 띄워야 생기고 24시간이 지나면 모름이 된다. 한 번도 보내지 않으면 값이 없어 계속 보내지 않게 된다. 10건은 작업자를 하루 네댓에서 열 개 띄울 때 하루 이틀 치라 하루의 쏠림에는 돌지 않고 한 주 안에는 여러 번 돈다. 2건은 그 사이에 Codex 값이 이어질 만큼이고, Claude가 남을 때 일을 떠넘길 만큼은 아니다. 10건이 차기 전에는 돌지 않는다. 독립 리뷰(`--other-eyes`, `--not-model`)는 세지 않는다. 리뷰만 Codex로 가는 것도 기운 것이다.
 
 ## 기록과 통계
 
-`route.py`는 `--task`를 준 판정마다 `<상태>/routing.log`에 한 줄(JSON)을 덧붙인다: 시각 `at`, 작업 `task`, `kind`, 물음의 답 `answers`(직접 골랐으면 `null`), `level`, `level_by`(`물음표`·`직접 고름`), 한도 상태 `state`, 보낸 곳 `provider`·`model`·`effort`, `spawn`, 이유 `why`. 같은 작업을 다시 재면 마지막 줄만 센다. 같은 사용량과 같은 기록이면 같은 판정이 나온다.
+`route.py`는 `--task`를 준 판정마다 `<상태>/routing.log`에 한 줄(JSON)을 덧붙인다: 시각 `at`, 작업 `task`, `kind`, 물음의 답 `answers`(직접 골랐으면 `null`), `level`, `level_by`(`물음표`·`직접 고름`), `other_eyes`, `not_model`, `urgent`, 한도 상태 `state`, 보낸 곳 `provider`·`model`·`effort`, `spawn`, 이유 `why`. 같은 작업을 다시 재면 마지막 줄만 센다. 같은 사용량과 같은 기록이면 같은 판정이 나온다.
 
 ```bash
 python3 -I <스킬>/scripts/route.py --stats --days 7 --usage <상태>/usage.json

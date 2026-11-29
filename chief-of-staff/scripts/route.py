@@ -377,9 +377,9 @@ def latest(rows, skip=None):
 
 def recent_providers(rows, task):
     """기울기 규칙이 보는 것: 이 작업을 뺀 최근 작업 가운데 띄워도 된다고 나왔고 리뷰가 아닌 것의 공급자.
-    띄우지 못했거나 띄울지 정하지 못한 판정, 독립 리뷰(다른 모델로 대신 본 것 포함)는 세지 않는다."""
+    띄우지 못했거나 띄울지 정하지 못한 판정, 독립 리뷰(--not-model로 다른 모델이 대신 본 것 포함)는 세지 않는다."""
     return [r.get("provider") for r in latest(rows, skip=task)
-            if r.get("provider") in ("claude", "codex") and r.get("role") != "review" and not r.get("other_eyes") and r.get("spawn") is True]
+            if r.get("provider") in ("claude", "codex") and r.get("role") != "review" and not r.get("other_eyes") and not r.get("not_model") and r.get("spawn") is True]
 
 
 def stats(rows, bad, days, now, limits, path):
@@ -523,7 +523,7 @@ def main(argv=None):
     logged = "적지 않음(--task가 없다)" if not args.task else "적지 않음(--no-log)" if args.no_log else str(log)
     if args.task and not args.no_log:
         line = {"at": now.isoformat(timespec="seconds"), "task": args.task, "kind": args.kind, "answers": answers,
-                "level": level, "level_by": result["level_by"], "other_eyes": args.other_eyes, "urgent": args.urgent,
+                "level": level, "level_by": result["level_by"], "other_eyes": args.other_eyes, "not_model": args.not_model, "urgent": args.urgent,
                 "state": result["state"], "provider": result["provider"], "model": result["model"], "effort": result["effort"],
                 "role": result["role"], "spawn": result["spawn"], "why": result["why"]}
         try:
