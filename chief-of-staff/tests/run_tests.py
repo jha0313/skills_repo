@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import contextlib
+import io
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -26,6 +29,13 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="chief-test-"))
         self.addCleanup(shutil.rmtree, self.home)
+        user_home = self.home / "user-home"
+        user_home.mkdir()
+        # 모든 자식 프로세스가 개발자의 사용량 캐시·로그인·설정 환경을 물려받지 않는다.
+        isolated = mock.patch.dict(os.environ, {"HOME": str(user_home), "PATH": os.defpath,
+                                              "TMPDIR": tempfile.gettempdir()}, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
 
     def task(self, tid, result=None, project="acme-web", kind="run", **head):
         folder = self.home / "tasks" / tid
@@ -545,56 +555,56 @@ class PaceAge(unittest.TestCase):
 
 class Route(unittest.TestCase):
     def go(self, kind="ship", level="mid", **kw):
-        usage_ = {k: kw.pop(k) for k in ("claude", "fable", "codex", "cli", "mem_free_pct") if k in kw}
+        usage_ = {"claude": OK, "codex": OK}
+        usage_.update({k: kw.pop(k) for k in ("claude", "fable", "codex", "cli", "mem_free_pct") if k in kw})
         return route.decide(kind, level, usage_, **kw)
 
     def pick(self, *args, **kw):
         r = self.go(*args, **kw)
         return (r["provider"], r["model"], r["effort"])
 
-    def test_base_table_when_usage_is_unknown(self):
-        want = {("high", "ship"): ("fable", "high"), ("high", "run"): ("fable", "high"), ("high", "scout"): ("fable", "high"),
-                ("mid", "ship"): ("opus", "high"), ("mid", "run"): ("opus", "medium"), ("mid", "scout"): ("opus", "medium"),
-                ("low", "ship"): ("sonnet", "medium"), ("low", "run"): ("sonnet", "medium"), ("low", "scout"): ("sonnet", "medium")}
-        for (level, kind), (model, effort) in want.items():
-            self.assertEqual(self.pick(kind, level), ("claude", model, effort), (level, kind))
+    def test_unknown_usage_uses_light_candidates(self):
+        for level in route.LEVELS:
+            for kind in route.KINDS:
+                r = route.decide(kind, level, {})
+                self.assertEqual((r["provider"], r["model"], r["effort"]), ("claude", "sonnet", "medium"))
 
     def test_base_table_matches_the_doc(self):
         doc = (SKILL / "references/routing.md").read_text("utf-8").split("## 기본 표")[1].split("## ")[0]
         for level in route.LEVELS:
             cells = [c.strip() for c in re.search(rf"^\| `{level}` \|(.*)\|$", doc, re.M)[1].split("|")]
-            self.assertEqual(cells, [" ".join(route.BASE[level][k]) for k in route.KINDS], level)
+            want = [" / ".join(" ".join(route.BASE[level][p][k]) for k in route.KINDS) for p in ("claude", "codex")]
+            self.assertEqual(cells, want, level)
 
-    def test_tight_claude_keeps_only_hard_work(self):
-        self.assertEqual(self.pick("ship", "mid", claude=TIGHT, codex=OK)[0], "codex")
-        self.assertEqual(self.pick("scout", "low", claude=TIGHT)[0], "codex")  # Codex를 모르면 보통으로 다룬다
-        self.assertEqual(self.pick("ship", "high", claude=TIGHT, codex=SPARE), ("claude", "fable", "high"))
+    def test_tight_claude_can_send_hard_work_to_codex(self):
+        for level in route.LEVELS:
+            self.assertEqual(self.pick("ship", level, claude=TIGHT, codex=SPARE)[0], "codex")
 
-    def test_spare_codex_takes_ordinary_work(self):
-        self.assertEqual(self.pick("ship", "mid", claude=OK, codex=SPARE), ("codex", None, "high"))
-        self.assertEqual(self.pick("ship", "high", claude=OK, codex=SPARE)[0], "claude")
+    def test_spare_codex_takes_all_levels(self):
+        for level in route.LEVELS:
+            self.assertEqual(self.pick("ship", level, claude=OK, codex=SPARE)[0], "codex")
         self.assertEqual(self.pick("ship", "mid", claude=OK, codex=OK)[0], "claude")
 
-    def test_both_spare_stays_on_claude_and_steps_up(self):
-        self.assertEqual(self.pick("run", "mid", claude=SPARE, codex=SPARE), ("claude", "opus", "high"))
-        self.assertEqual(self.pick("scout", "low", claude=SPARE, codex=SPARE), ("claude", "sonnet", "high"))
-        self.assertEqual(self.pick("ship", "mid", claude=SPARE, fable=SPARE), ("claude", "fable", "medium"))
-        self.assertEqual(self.pick("ship", "mid", claude=SPARE, fable=OK), ("claude", "opus", "high"))
+    def test_spare_usage_keeps_level_effort(self):
+        self.assertEqual(self.pick("run", "mid", claude=SPARE, codex=SPARE), ("claude", "opus", "medium"))
+        self.assertEqual(self.pick("scout", "low", claude=SPARE, codex=SPARE), ("claude", "sonnet", "medium"))
+        self.assertEqual(self.pick("ship", "mid", claude=SPARE, fable=SPARE), ("claude", "opus", "high"))
+        self.assertEqual(self.pick("ship", "high", claude=SPARE, fable=SPARE), ("claude", "fable", "high"))
 
-    def test_both_tight_steps_down_inside_claude(self):
-        self.assertEqual(self.pick("ship", "mid", claude=TIGHT, codex=TIGHT), ("claude", "sonnet", "high"))
-        self.assertEqual(self.pick("ship", "mid", claude=pool(85, 12), codex=pool(86, 12)), ("claude", "sonnet", "high"))
-        self.assertEqual(self.pick("ship", "low", claude=TIGHT, codex=TIGHT), ("claude", "sonnet", "medium"))
-        self.assertEqual(self.pick("ship", "mid", claude=TIGHT, without=["codex"]), ("claude", "sonnet", "high"))
+    def test_both_tight_still_compare_headroom(self):
+        self.assertEqual(self.pick("ship", "mid", claude=TIGHT, codex=TIGHT), ("claude", "opus", "high"))
+        self.assertEqual(self.pick("ship", "mid", claude=pool(85, 12), codex=pool(86, 12)), ("claude", "opus", "high"))
+        self.assertEqual(self.pick("ship", "mid", claude=TIGHT, without=["codex"]), ("claude", "opus", "high"))
 
-    def test_fable_limit_steps_down_to_opus(self):
-        for fable in (TIGHT, OUT):
+    def test_fable_only_when_known_spare(self):
+        for fable in (None, OK, TIGHT, OUT):
             self.assertEqual(self.pick("scout", "high", claude=OK, fable=fable), ("claude", "opus", "high"))
-        self.assertEqual(self.pick("scout", "high", claude=OK, fable=OK), ("claude", "fable", "high"))
+        self.assertEqual(self.pick("scout", "high", claude=OK, fable=SPARE), ("claude", "fable", "high"))
 
     def test_reached_claude_goes_to_codex(self):
         for level in route.LEVELS:
-            self.assertEqual(self.pick("ship", level, claude=OUT, codex=OK), ("codex", None, "high"), level)
+            effort = "medium" if level == "low" else "high"
+            self.assertEqual(self.pick("ship", level, claude=OUT, codex=OK), ("codex", None, effort), level)
 
     def test_one_provider_missing(self):
         self.assertEqual(self.pick("ship", "mid", claude=TIGHT, without=["codex"])[0], "claude")
@@ -603,7 +613,7 @@ class Route(unittest.TestCase):
 
     def test_missing_claude_cli_does_not_block_subagents(self):
         """astra 리뷰: CLI가 PATH에 없다고 호스트의 subagent 길까지 막던 일."""
-        self.assertEqual(self.pick("ship", "high", cli={"claude": False, "codex": False}), ("claude", "fable", "high"))
+        self.assertEqual(self.pick("ship", "high", cli={"claude": False, "codex": False}), ("claude", "opus", "high"))
         with self.assertRaises(route.BadUsage):
             self.go(cli=[1])
 
@@ -676,7 +686,7 @@ class Route(unittest.TestCase):
         self.assertEqual(pick(not_model="opus"), ("claude", "fable", "high"))
         self.assertEqual(pick(not_model="opus", fable=OUT), ("claude", "sonnet", "high"))    # fable이 닿아 opus로 내려온 뒤
         self.assertEqual(self.pick("scout", "low", not_model="sonnet"), ("claude", "opus", "high"))
-        self.assertIn("fable이 만든 것을 보는 일", " ".join(self.go("scout", "high", not_model="fable")["why"]))
+        self.assertIn("fable이 만든 것을 보는 일", " ".join(self.go("scout", "high", fable=SPARE, not_model="fable")["why"]))
         r = self.go("scout", "high", urgent=True, not_model="fable", claude=OK, fable=OUT)
         self.assertEqual((r["model"], r["reset"]), ("opus", None))   # 쓰지 않을 모델의 리셋권은 묻지 않는다
 
@@ -700,7 +710,7 @@ class Route(unittest.TestCase):
         self.assertEqual(ask(urgent=True, claude=OUT, codex=OUT), "weekly")
         self.assertEqual(ask(urgent=True, level="mid", claude=OUT, codex=OUT), "weekly")
         self.assertIsNone(ask(urgent=True, level="mid", claude=OUT, codex=OK))  # Codex로 갈 수 있다
-        self.assertEqual(ask(urgent=True, level="high", claude=OUT, codex=OK), "weekly")
+        self.assertIsNone(ask(urgent=True, level="high", claude=OUT, codex=OK))
         self.assertIsNone(ask(urgent=True, claude=pool(99, 5), codex=OUT))
         self.assertIsNone(ask(urgent=True, without=["claude"], fable=OUT))
 
@@ -723,22 +733,151 @@ class Route(unittest.TestCase):
                             self.assertIn(r["effort"], ("medium", "high"))
 
 
+class RouteBalance(Base):
+    def test_every_level_has_two_candidates_and_uses_weekly_headroom(self):
+        scenarios = [(SPARE, TIGHT, "claude"), (TIGHT, SPARE, "codex"),
+                     (pool(30, 60), pool(20, 60), "codex"),
+                     (pool(20, 60), pool(30, 60), "claude"),
+                     (OUT, SPARE, "codex"), (SPARE, OUT, "claude")]
+        config = {"codex_model": "build-x", "codex_review_model": "review-x"}
+        for level in route.LEVELS:
+            for kind in route.KINDS:
+                for claude, codex, provider in scenarios:
+                    with self.subTest(level=level, kind=kind, claude=claude, codex=codex):
+                        r = route.decide(kind, level, {"claude": claude, "codex": codex}, config=config)
+                        self.assertEqual(set(r["candidates"]), {"claude", "codex"})
+                        self.assertEqual(r["provider"], provider)
+                        expected_model = "build-x" if provider == "codex" else ("sonnet" if level == "low" else "opus")
+                        expected_effort = "medium" if level == "low" or (provider == "claude" and level == "mid" and kind != "ship") else "high"
+                        self.assertEqual((r["model"], r["effort"]), (expected_model, expected_effort))
+
+    def test_reported_hard_job_uses_codex_at_83_vs_31_percent(self):
+        r = route.decide("ship", "high", {"claude": pool(83, 70), "codex": pool(31, 60)},
+                         config={"codex_model": "build-x"})
+        self.assertEqual((r["provider"], r["model"], r["effort"]), ("codex", "build-x", "high"))
+
+    def test_explicit_config_and_exclusions_keep_two_safe_candidates(self):
+        config = {"levels": {"high": {"claude": {"model": "fable", "effort": "high"}}}}
+        for fable in (None, TIGHT, OUT):
+            r = route.decide("ship", "high", {"claude": SPARE, "codex": OUT, "fable": fable}, config=config)
+            self.assertEqual(r["model"], "opus")
+        r = route.decide("scout", "high", {"claude": SPARE, "codex": SPARE, "fable": SPARE}, not_model="fable", without=["codex"])
+        self.assertEqual((r["provider"], r["model"]), ("claude", "opus"))
+        self.assertFalse(r["candidates"]["codex"]["available"])
+
+    def test_same_state_compares_pace_before_raw_used_and_ties_are_stable(self):
+        r = route.decide("ship", "high", {"claude": pool(20, 100), "codex": pool(25, 30)})
+        self.assertEqual(r["provider"], "codex")  # 같은 남음이라도 초기화 예상 사용률이 낮다
+        for _ in range(3):
+            self.assertEqual(route.decide("ship", "high", {"claude": SPARE, "codex": SPARE})["provider"], "claude")
+
+    def test_level_configuration_and_review_model(self):
+        config = {"codex_model": "build-x", "codex_review_model": "review-x",
+                  "levels": {"high": {"claude": {"model": "sonnet", "effort": "high"},
+                                      "codex": {"model_key": "codex_review_model", "effort": "high"}}}}
+        r = route.decide("scout", "high", {"claude": TIGHT, "codex": SPARE}, config=config)
+        self.assertEqual((r["model"], r["effort"]), ("review-x", "high"))
+        self.assertEqual(r["candidates"]["claude"]["model"], "sonnet")
+        r = route.decide("scout", "low", {"codex": SPARE}, other_eyes=True, config=config)
+        self.assertEqual((r["provider"], r["model"], r["effort"]), ("codex", "review-x", "high"))
+
+    def test_reverse_review_uses_other_provider(self):
+        r = route.decide("scout", "high", {"claude": TIGHT, "codex": SPARE}, other_eyes=True, built_by="codex")
+        self.assertEqual((r["provider"], r["role"]), ("claude", "review"))
+        r = route.decide("scout", "high", {"claude": OUT, "codex": SPARE}, other_eyes=True, built_by="codex")
+        self.assertIsNone(r["provider"])
+
+    def test_ship_launch_has_no_conflicting_sandbox_flag(self):
+        args = route.launch({"provider": "codex", "model": None, "effort": "high"}, "ship", "/opt/state/tasks/x/out")
+        self.assertIn("--approve-for-me", args)
+        self.assertNotIn("-s", args)
+        self.assertNotIn("--sandbox", args)
+        self.assertEqual(args[-2:], ["--add-dir", "/opt/state/tasks/x/out"])
+
+    def auto_route(self, response=None, error=None, *extra):
+        buf = io.StringIO()
+        with mock.patch.object(route.subprocess, "run", side_effect=error, return_value=response) as run:
+            with contextlib.redirect_stdout(buf):
+                route.main(["--home", str(self.home), "--kind", "scout", "--level", "high", *extra])
+        return buf.getvalue(), run
+
+    def test_missing_usage_reads_sibling_script(self):
+        response = subprocess.CompletedProcess([], 0, json.dumps({"claude": TIGHT, "codex": SPARE, "mem_free_pct": 60}), "")
+        out, run = self.auto_route(response)
+        self.assertIn("보낼 곳: codex", out)
+        self.assertIn("후보: Claude opus high · GPT", out)
+        self.assertIn("사용량: usage.py 자동 읽기", out)
+        self.assertEqual(run.call_args.args[0], [sys.executable, "-I", str(SKILL / "scripts/usage.py")])
+
+    def test_automatic_usage_runs_only_the_fake_sibling_in_an_empty_home(self):
+        scripts = self.home / "scripts"
+        scripts.mkdir()
+        route_script = scripts / "route.py"
+        shutil.copyfile(SKILL / "scripts/route.py", route_script)
+        fixed = {"claude": TIGHT, "codex": SPARE, "mem_free_pct": 60,
+                 "cli": {"claude": True, "codex": True}}
+        (scripts / "usage.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            "Path(__file__).with_name('called').write_text('fake usage only')\n"
+            f"print(json.dumps({fixed!r}))\n", "utf-8")
+        # --usage를 생략하는 실제 프로세스 시험은 복사한 route와 가짜 usage만 쓴다.
+        proc = subprocess.run([sys.executable, "-I", str(route_script), "--home", str(self.home),
+                               "--kind", "scout", "--level", "high", "--json"],
+                              capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((scripts / "called").read_text(), "fake usage only")
+        data = json.loads(proc.stdout)
+        self.assertEqual((data["provider"], data["effort"], data["usage_source"]),
+                         ("codex", "high", "usage.py 자동 읽기"))
+        self.assertEqual(list(Path(os.environ["HOME"]).iterdir()), [])
+
+    def test_auto_usage_failure_is_loud_and_conservative(self):
+        failures = [subprocess.CompletedProcess([], 1, "", ""), subprocess.CompletedProcess([], 0, "broken", ""),
+                    subprocess.CompletedProcess([], 0, "[]", ""), subprocess.CompletedProcess([], 0, '{"cli": []}', ""),
+                    subprocess.CompletedProcess([], 0, '{"at": "2020-01-01"}', "")]
+        for response in failures:
+            out, _ = self.auto_route(response)
+            self.assertTrue(out.startswith("사용량을 읽지 못함"), out)
+            self.assertIn("usage.py --refresh 0", out.splitlines()[0])
+            self.assertIn("보낼 곳: claude · sonnet · effort medium", out)
+        out, _ = self.auto_route(error=subprocess.TimeoutExpired("usage.py", 45))
+        self.assertTrue(out.startswith("사용량을 읽지 못함"))
+
+    def test_unknown_or_partial_usage_is_visible_in_json(self):
+        response = subprocess.CompletedProcess([], 0, '{"claude": null, "codex": null}', "")
+        out, _ = self.auto_route(response, None, "--json")
+        data = json.loads(out)
+        self.assertTrue(data["warnings"])
+        self.assertEqual(data["usage_source"], "usage.py 자동 읽기")
+        self.assertEqual((data["model"], data["effort"]), ("sonnet", "medium"))
+
+    def test_invalid_candidate_config_is_rejected(self):
+        for config in ({"levels": []}, {"levels": {"high": {"claude": None}}},
+                       {"levels": {"high": {"codex": {"model_key": "typo"}}}},
+                       {"levels": {"high": {"claude": {"model": "not-an-alias"}}}},
+                       {"levels": {"low": {"codex": {"effort": "typo"}}}}):
+            with self.subTest(config=config), self.assertRaises(route.BadUsage):
+                route.decide("ship", "high", {}, config=config)
+
+
 class RouteCli(Base):
-    def run_route(self, *args, usage_=None, stdin=None):
+    def run_route(self, *args, usage_=None, stdin=None, cwd=None):
+        if usage_ is None and "--usage" not in args:
+            usage_ = {"claude": OK, "codex": OK}
         if usage_ is not None:
             (self.home / "usage.json").write_text(json.dumps(usage_), "utf-8")
             args = (*args, "--usage", str(self.home / "usage.json"))
         return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), *args],
-                              capture_output=True, text=True, encoding="utf-8", input=stdin, timeout=30)
+                              capture_output=True, text=True, encoding="utf-8", input=stdin, timeout=30, cwd=cwd)
 
     def args_line(self, *args):
         return re.search(r"^띄울 때 붙일 인자: (.*)$", self.run_route(*args).stdout, re.M)[1]
 
     def test_text_output_has_what_the_brief_needs(self):
-        out = self.run_route("--kind", "ship", "--level", "high", usage_={"mem_free_pct": 55}).stdout
-        self.assertIn("보낼 곳: claude · fable · effort high", out)
-        self.assertIn("brief의 model: claude fable high", out)
-        self.assertIn("띄울 때 붙일 인자: --model fable --effort high", out)
+        out = self.run_route("--kind", "ship", "--level", "high", usage_={"claude": OK, "codex": OK, "mem_free_pct": 55}).stdout
+        self.assertIn("보낼 곳: claude · opus · effort high", out)
+        self.assertIn("brief의 model: claude opus high", out)
+        self.assertIn("띄울 때 붙일 인자: --model opus --effort high", out)
         self.assertIn("띄워도 되나: 예. 빈 메모리 55%", out)
         self.assertIn("리셋권: 묻지 않는다", out)
 
@@ -746,7 +885,8 @@ class RouteCli(Base):
         for kind, tail in (("ship", "--approve-for-me --add-dir '<상태>/tasks/<id>/out'"), ("run", "-a on-request --add-dir '<상태>/tasks/<id>/out'"),
                            ("scout", "-a on-request -C '<상태>/tasks/<id>/out'")):
             line = self.args_line("--kind", kind, "--level", "mid", "--without", "claude")
-            self.assertEqual(line, "-c 'model_reasoning_effort=\"high\"' -s workspace-write " + tail
+            sandbox = "" if kind == "ship" else "-s workspace-write "
+            self.assertEqual(line, "-c 'model_reasoning_effort=\"high\"' " + sandbox + tail
                              + " (미리보기: --task <id>를 줘야 실제 경로가 나온다)", kind)
             self.assertNotRegex(line, "dangerously|danger-full-access|never")
 
@@ -791,7 +931,7 @@ class RouteCli(Base):
         self.addCleanup(setattr, route, "temp_roots", keep)
         route.temp_roots = lambda: []   # 시험의 상태 폴더가 임시 폴더라 그 검사는 끈다
         usage_file = self.home / "u.json"
-        usage_file.write_text('{"mem_free_pct": 60}', "utf-8")
+        usage_file.write_text(json.dumps({"claude": OK, "codex": OK, "mem_free_pct": 60}), "utf-8")
         import contextlib
         import io
 
@@ -833,11 +973,11 @@ class RouteCli(Base):
             proc = ask(at)
             self.assertNotEqual(proc.returncode, 0, at)
             self.assertEqual(proc.stdout, "")
-            self.assertIn("route.py: 사용량을 읽지 못함", proc.stderr)
+            self.assertIn("route.py: 사용량", proc.stderr)
             self.assertNotIn("Traceback", proc.stderr)
 
     def test_no_claude_cli_is_said_in_the_text(self):
-        out = self.run_route("--kind", "ship", "--level", "high", usage_={"cli": {"claude": False, "codex": True}}).stdout
+        out = self.run_route("--kind", "ship", "--level", "high", usage_={"claude": OK, "codex": OK, "cli": {"claude": False, "codex": True}}).stdout
         self.assertIn("띄우는 방식: 호스트의 Claude subagent만", out)
         self.assertNotIn("띄우는 방식", self.run_route("--kind", "ship", "--level", "high").stdout)
 
@@ -851,8 +991,10 @@ class RouteCli(Base):
     def test_task_id_becomes_a_real_path_and_bad_ids_stop(self):
         self.assertTrue(self.args_line("--kind", "ship", "--level", "mid", "--without", "claude", "--task", "pay-fix")
                         .endswith(f"--approve-for-me --add-dir {self.home}/tasks/pay-fix/out"))
-        rel = subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", "state", "--kind", "scout", "--level", "low",
-                              "--without", "claude", "--task", "t1"], capture_output=True, text=True, encoding="utf-8", cwd=self.home)
+        rel = self.run_route("--home", "state", "--kind", "scout", "--level", "low",
+                             "--without", "claude", "--task", "t1", cwd=self.home)
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertNotIn("사용량을 읽지 못함", rel.stdout)
         self.assertIn(f"-C {os.path.realpath(self.home)}/state/tasks/t1/out", rel.stdout)   # 상대 경로로 줘도 절대 경로로 낸다
         for bad in ("../x", "a b", "A", "-x", ""):
             proc = self.run_route("--kind", "ship", "--level", "mid", "--task", bad)
@@ -1403,9 +1545,9 @@ class RoutingDocs(unittest.TestCase):
             self.assertIsNone(route.decide("scout", "mid", {**data, "cli": {"claude": True, "codex": False}}, other_eyes=True)["provider"])
 
     def test_rules_in_the_doc_say_when_codex_is_usable(self):
-        rules = self.read("references/routing.md").split("`route.py`는 위에서부터")[1].split("## ")[0]
-        self.assertIn("4. `mid`·`low`인데 Codex를 쓸 수 있고", rules)
-        self.assertIn("Codex를 못 쓰면 띄우지 않고 사용자에게 묻는다", rules)
+        rules = self.read("references/routing.md").split("모든 난이도(high 포함)에서")[1].split("## ")[0]
+        self.assertIn("쓸 수 없는 공급자를 제외한다", rules)
+        self.assertIn("다른 공급자를 쓸 수 없으면 띄우지 않는다", self.read("references/routing.md"))
         doc = self.read("references/routing.md")
         self.assertIn('grep -A1 -E "^[[:space:]]*Current week \\(all models\\)[[:space:]]*$" | grep -Eq "[0-9]% used[[:space:]]*$" && herdr agent send-keys', doc)
         check = doc.split("--lines 200 | ")[1].split(" && herdr agent send-keys")[0]   # 예시의 검사를 그대로 돌려 본다

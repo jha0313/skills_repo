@@ -8,7 +8,7 @@
 --level  high(머지·보안·돈·설계·검증처럼 틀리면 비싼 일) | mid(보통 구현) | low(조사·대조·기계적 수정·반복)
 --other-eyes  Claude가 만든 것을 다른 공급자가 독립으로 봐야 할 때
 --urgent      오늘 안에 끝나야 할 때. 리셋권을 물을지 판단할 때만 쓴다
---usage  usage.py가 낸 JSON 파일(`-`는 표준 입력). 없으면 사용량을 모르는 것으로 본다
+--usage  usage.py가 낸 JSON 파일(`-`는 표준 입력). 없으면 같은 폴더의 usage.py로 로컬 사용량을 자동 읽는다
 --without claude|codex  그 공급자를 쓰지 않는다(여러 번 가능)
 --task   작업 id. 주면 Codex 인자에 그 작업의 결과 폴더(tasks/<id>/out) 실제 경로를 넣는다
 --workspace  작업자를 띄울 작업 공간. 상태 폴더가 그 안에 있으면 Codex로 띄우지 않는다. ship·run을 Codex로 띄우려면 꼭 준다
@@ -25,6 +25,7 @@ import math
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,10 +42,13 @@ SNAPSHOT_MAX_MIN = 60  # usage.py를 돌린 지 이보다 오래됐으면 다시
 MEM_MIN_FREE = 30  # 빈 메모리가 이보다 낮으면 새 작업자를 띄우지 않는다(%)
 
 KINDS, LEVELS = ("ship", "run", "scout"), ("high", "mid", "low")
-BASE = {  # level → kind → (Claude 별칭, effort)
-    "high": {k: ("fable", "high") for k in KINDS},
-    "mid": {"ship": ("opus", "high"), "run": ("opus", "medium"), "scout": ("opus", "medium")},
-    "low": {k: ("sonnet", "medium") for k in KINDS},
+BASE = {  # level → provider → kind → (별칭 또는 routing.json 모델 칸, effort)
+    "high": {"claude": {k: ("opus", "high") for k in KINDS},
+             "codex": {k: ("codex_model", "high") for k in KINDS}},
+    "mid": {"claude": {"ship": ("opus", "high"), "run": ("opus", "medium"), "scout": ("opus", "medium")},
+            "codex": {k: ("codex_model", "high") for k in KINDS}},
+    "low": {"claude": {k: ("sonnet", "medium") for k in KINDS},
+            "codex": {k: ("codex_model", "medium") for k in KINDS}},
 }
 WORD = {"out": "닿음", "tight": "빠듯", "ok": "보통", "spare": "남음", "unknown": "모름"}
 NAME = {"claude": "Claude 주간", "fable": "Fable 주간", "codex": "Codex 주간"}
@@ -114,10 +118,49 @@ def pace(pool):
     return "ok", f"{used:.0f}% 사용, 이 속도면 초기화 때 {at_reset:.0f}%"
 
 
-def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elapsed_h=0.0, not_model=None):
+def routing_config(config):
+    """모든 설정 칸을 먼저 검사한다. 후보 삭제나 오타를 조용히 무시하지 않는다."""
+    if not isinstance(config, dict) or set(config) - {"codex_model", "codex_review_model", "levels"}:
+        raise BadUsage("routing.json의 칸이 틀림")
+    for key in ("codex_model", "codex_review_model"):
+        value = config.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise BadUsage("routing.json의 모델 이름이 글자가 아님")
+    levels = config.get("levels", {})
+    if not isinstance(levels, dict) or set(levels) - set(LEVELS):
+        raise BadUsage("routing.json의 levels가 틀림")
+    for level, providers in levels.items():
+        if not isinstance(providers, dict) or set(providers) - {"claude", "codex"}:
+            raise BadUsage(f"routing.json의 levels.{level}이 틀림")
+        for provider, cell in providers.items():
+            model_field = "model" if provider == "claude" else "model_key"
+            choices = ("fable", "opus", "sonnet") if provider == "claude" else ("codex_model", "codex_review_model")
+            if (not isinstance(cell, dict) or set(cell) - {model_field, "effort"}
+                    or (model_field in cell and cell[model_field] not in choices)
+                    or ("effort" in cell and cell["effort"] not in ("medium", "high"))):
+                raise BadUsage(f"routing.json의 levels.{level}.{provider} 후보가 틀림")
+    return levels
+
+
+def headroom(state, pool):
+    """상태 → 초기화 예상 여유 → 현재 잔량 → 가까운 초기화. 완전 동률만 Claude 우선."""
+    rank = {"out": -1, "tight": 0, "unknown": 1, "ok": 2, "spare": 3}[state]
+    if state == "unknown":
+        return rank, 0, 0, 0
+    used, left, age = pool["used"], pool["left"], pool["age"] or 0
+    projected = used
+    if left is not None and left > NEAR_RESET_H:
+        seen_left = left + age
+        projected += used / max(pool["window"] - seen_left, MIN_ELAPSED_H) * seen_left
+    return rank, 100 - projected, 100 - used, -(left if left is not None else MAX_WINDOW_H)
+
+
+def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elapsed_h=0.0, not_model=None, config=None, built_by="claude"):
     """→ {"provider", "model", "effort", "role", "why", "state", "detail", "reset", "spawn", "spawn_why", "how"}."""
     if not isinstance(usage, dict):
         raise BadUsage("사용량이 JSON 객체가 아님")
+    levels = routing_config({} if config is None else config)
+    config = {} if config is None else config
     pools = {k: clean(usage.get(k), k, elapsed_h) for k in NAME}
     mem = number(usage.get("mem_free_pct"), "mem_free_pct", 0, 100)
     cli = usage.get("cli", {})  # 없는 것과 null은 다르다. 적었으면 형이 맞아야 한다
@@ -132,9 +175,33 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
         state[k], detail[k] = pace(pools[k])
     # Claude는 CLI가 없어도 호스트의 subagent로 띄울 수 있다. Codex는 CLI가 없으면 못 띄운다.
     have = {"claude": "claude" not in without, "codex": "codex" not in without and codex_cli is not False}
-    claude_ok = have["claude"] and state["claude"] != "out"
-    codex_ok = have["codex"] and state["codex"] != "out"
-    why = []
+    usable = {p: have[p] and state[p] != "out" for p in have}
+    why, candidates = [], {}
+    for provider in have:
+        model, effort = BASE[level][provider][kind]
+        cell = levels.get(level, {}).get(provider, {})
+        model = cell.get("model" if provider == "claude" else "model_key", model)
+        effort = cell.get("effort", effort)
+        if provider == "claude":
+            if level == "high" and not cell.get("model") and state["fable"] == "spare" and state["claude"] in ("ok", "spare"):
+                model = "fable"
+            if model == "fable" and state["fable"] in ("unknown", "out", "tight"):
+                model = "opus"
+            if state[provider] == "unknown":
+                model, effort = "sonnet", "medium"
+            if model == not_model:
+                model = "opus" if model != "opus" else ("fable" if state["fable"] not in ("out", "tight") else "sonnet")
+                effort = "high"
+                why.append(f"{not_model}이 만든 것을 보는 일이라 {model} high로 바꾼다")
+        else:
+            if other_eyes:
+                model, effort = "codex_review_model", "high"
+            elif state[provider] == "unknown":
+                effort = "medium"
+            model = config.get(model)
+        if other_eyes:
+            effort = "high"
+        candidates[provider] = {"model": model, "effort": effort, "available": usable[provider], "state": state[provider]}
 
     def no(p):
         return f"{p.capitalize()}를 쓸 수 없다" if not have[p] else f"{NAME[p]} 한도에 닿았다({detail[p]})"
@@ -152,56 +219,35 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
         if reset == "fable" and not_model == "fable":  # 쓰지 않을 모델의 한도를 채울 까닭이 없다
             reset = None
         return {"provider": provider, "model": model, "effort": effort, "role": role, "why": why,
-                "state": state, "detail": detail, "spawn": spawn, "spawn_why": spawn_why,
+                "state": state, "detail": detail, "candidates": candidates, "spawn": spawn, "spawn_why": spawn_why,
                 "how": "subagent" if provider == "claude" and claude_cli is False else None,
                 # 메모리 때문에 못 띄울 때는 리셋해도 소용없다. 다시 잰 뒤에 판단한다
                 "reset": reset if ask_reset and not (mem is not None and mem < MEM_MIN_FREE) else None}
 
     if other_eyes:
-        if codex_ok:
-            why.append("다른 눈이 필요한 일이라 Codex로 보낸다")
-            return out("codex", effort="high", role="review")
-        why.append(f"다른 눈이 필요하지만 {no('codex')}. Claude로 보내면 독립 리뷰가 아니다. "
-                   "Claude의 다른 모델로 볼지 사용자에게 묻고, 그러기로 하면 --other-eyes 대신 --not-model <만든 모델>로 다시 돌린다")
-        return out(None, ask_reset=False)
-    if not claude_ok:
-        why.append(no("claude"))
-        if codex_ok:
-            why.append("Codex로 보낸다")
-            return out("codex", effort="high", role="build")
-        why.append(no("codex") + ". 초기화를 기다리거나 사용자에게 묻는다")
-        return out(None)
-    if level != "high" and codex_ok and state["codex"] != "tight":
-        if state["claude"] == "tight":
-            why.append(f"Claude가 빠듯하다({detail['claude']}). 어려운 일만 Claude에 남기고 이 일은 Codex로 보낸다")
-            return out("codex", effort="high", role="build")
-        if state["codex"] == "spare" and state["claude"] != "spare":
-            why.append(f"Codex가 남는다({detail['codex']}). 구독을 다 쓰도록 이 일은 Codex로 보낸다")
-            return out("codex", effort="high", role="build")
-
-    model, effort = BASE[level][kind]
-    why.append(f"{kind}·{level}의 기본은 {model} {effort}")
-    if model == "fable" and state["fable"] in ("out", "tight"):
-        model = "opus"
-        why.append(f"Fable이 {WORD[state['fable']]}({detail['fable']})이라 opus로 내린다")
-    if state["claude"] == "tight":
-        if level == "mid":
-            model, effort = "sonnet", "high"
-            why.append(f"Claude가 빠듯하고({detail['claude']}) Codex로 보낼 수 없어 sonnet으로 내린다")
-        elif level == "high":
-            why.append(f"Claude가 빠듯하지만({detail['claude']}) 어려운 일이라 Claude에 남긴다")
-    elif state["claude"] == "spare" and level != "high":
-        if level == "mid" and kind == "ship" and state["fable"] == "spare":
-            model, effort = "fable", "medium"
-            why.append(f"Claude와 Fable이 남는다({detail['fable']}). fable medium으로 올린다")
-        elif effort == "medium":
-            effort = "high"
-            why.append(f"Claude가 남는다({detail['claude']}). effort를 high로 올린다")
-    if model == not_model:
-        model = "opus" if model != "opus" else ("fable" if state["fable"] not in ("out", "tight") else "sonnet")
-        effort = "high"
-        why.append(f"{not_model}이 만든 것을 보는 일이라 {model} high로 바꾼다")
-    return out("claude", model, effort)
+        target = "codex" if built_by == "claude" else "claude"
+        if not usable[target]:
+            why.append(f"다른 눈이 필요하지만 {no(target)}. 같은 공급자로 보내면 독립 리뷰가 아니다. "
+                       "다른 모델로 볼지 사용자에게 묻고, 그러기로 하면 --other-eyes 대신 --not-model <만든 모델>로 다시 돌린다")
+            return out(None, ask_reset=False)
+        why.append(f"{built_by}가 만든 것을 다른 공급자인 {target}로 보낸다")
+        provider, role = target, "review"
+    else:
+        allowed = [p for p in have if usable[p]]
+        if not allowed:
+            why.extend([no("claude"), no("codex") + ". 초기화를 기다리거나 사용자에게 묻는다"])
+            return out(None)
+        provider = max(allowed, key=lambda p: headroom(state[p], pools[p]))
+        role = "build" if provider == "codex" else None
+        why.append(" · ".join(f"{NAME[p]} {WORD[state[p]]}({detail[p]})" for p in have))
+        why.append(f"주간 여유(상태·초기화 예상 잔량·현재 잔량·초기화 시간)를 비교해 {provider}로 보낸다. 완전 동률이면 Claude")
+        for p in have:
+            if not usable[p]:
+                why.append(no(p))
+    chosen = candidates[provider]
+    if state[provider] == "unknown":
+        why.append("사용량을 읽지 못해 더 가벼운 후보로 고른다. 독립 리뷰는 high effort를 유지한다")
+    return out(provider, chosen["model"], chosen["effort"], role)
 
 
 def reset_advice(level, urgent, state, pools, provider, role, have):
@@ -211,9 +257,9 @@ def reset_advice(level, urgent, state, pools, provider, role, have):
 
     if not urgent or not have["claude"] or role == "review":  # 독립 리뷰는 Claude 한도와 상관없다
         return None
-    if state["claude"] == "out" and far("claude") and (provider is None or level == "high"):
+    if state["claude"] == "out" and far("claude") and provider is None:
         return "weekly"
-    if level == "high" and state["claude"] != "out" and state["fable"] == "out" and far("fable"):
+    if provider == "claude" and level == "high" and state["fable"] == "out" and far("fable"):
         return "fable"
     return None
 
@@ -225,16 +271,24 @@ def launch(result, kind, out_dir):
     if result["provider"] != "codex":
         return []
     args = (["-m", result["model"]] if result["model"] else []) + [
-        "-c", f'model_reasoning_effort="{result["effort"]}"', "-s", "workspace-write"]
+        "-c", f'model_reasoning_effort="{result["effort"]}"']
     if kind == "ship":   # worktree 커밋이 승인 요청으로 넘어간다. 자동 검토에 맡긴다
         return args + ["--approve-for-me", "--add-dir", out_dir]
+    args += ["-s", "workspace-write"]
     if kind == "run":
         return args + ["-a", "on-request", "--add-dir", out_dir]
     return args + ["-a", "on-request", "-C", out_dir]  # scout: 프로젝트는 읽기만, 쓰기는 결과 폴더만
 
 
 def render(result, args, preview):
-    lines = []
+    lines = list(result["warnings"])
+    lines.append("사용량: " + result["usage_source"])
+    candidates = result["candidates"]
+    labels = []
+    for provider, label in (("claude", "Claude"), ("codex", "GPT")):
+        c = candidates[provider]
+        labels.append(f"{label} {c['model'] or '설정의 기본 모델'} {c['effort']}" + (" (사용 불가)" if not c["available"] else ""))
+    lines.append("후보: " + " · ".join(labels) + " → " + (result["provider"] or "없음"))
     if result["provider"] is None:
         lines.append("보낼 곳: 없음. 띄우지 않는다")
     else:
@@ -323,11 +377,29 @@ def load_json(path, what):
     return data
 
 
+def auto_usage(now=None):
+    """로컬 캐시만 읽는다. 명령 실패·잘못된 값·묵은 스냅샷은 경고하고 가벼운 후보를 쓴다."""
+    try:
+        proc = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("usage.py"))],
+                              capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
+        if proc.returncode:
+            return {}, "usage.py 실행 실패"
+        usage = json.loads(proc.stdout)
+        if not isinstance(usage, dict):
+            raise BadUsage("JSON 객체가 아님")
+        # 자동 입력도 명시 입력과 같은 경계 검사를 거친다.
+        decide("scout", "low", usage, elapsed_h=fresh(usage.get("at"), now))
+        return usage, None
+    except (OSError, subprocess.SubprocessError, ValueError) as err:
+        return {}, f"usage.py 결과를 쓸 수 없음({type(err).__name__})"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="작업을 어느 공급자·모델·effort로 보낼지 정한다.")
     parser.add_argument("--kind", required=True, choices=KINDS)
     parser.add_argument("--level", required=True, choices=LEVELS)
     parser.add_argument("--other-eyes", action="store_true")
+    parser.add_argument("--built-by", choices=["claude", "codex"], default="claude", help="--other-eyes 리뷰의 원 작성 공급자")
     parser.add_argument("--urgent", action="store_true")
     parser.add_argument("--usage")
     parser.add_argument("--without", action="append", default=[], choices=["claude", "codex"])
@@ -344,18 +416,26 @@ def main(argv=None):
     if args.task and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.task):
         sys.exit("route.py: --task는 소문자·숫자·하이픈으로 된 작업 id여야 함")
     home = Path(args.home).expanduser().absolute()  # Codex 인자의 경로는 어디서 띄워도 같아야 한다
-    usage = load_json(args.usage, "사용량") if args.usage else {}
     config = load_json(home / "routing.json", "routing.json") if (home / "routing.json").is_file() else {}
+    source, warning = ("--usage 입력", None) if args.usage else ("usage.py 자동 읽기", None)
+    if args.usage:
+        usage = load_json(args.usage, "사용량")
+    else:
+        usage, warning = auto_usage(args.now)
     try:
         elapsed = fresh(usage.get("at"), args.now)
-        result = decide(args.kind, args.level, usage, args.other_eyes, args.urgent, args.without, elapsed, args.not_model)
+        result = decide(args.kind, args.level, usage, args.other_eyes, args.urgent, args.without, elapsed, args.not_model,
+                        config=config, built_by=args.built_by)
     except BadUsage as err:
-        sys.exit(f"route.py: 사용량을 읽지 못함: {err}")
+        sys.exit(f"route.py: 사용량 또는 routing.json을 읽지 못함: {err}")
+    unknown = [NAME[p] for p in ("claude", "codex") if result["state"][p] == "unknown"]
+    warnings = []
+    if warning or unknown:
+        fix = shlex.join([sys.executable, "-I", str(Path(__file__).with_name("usage.py"))])
+        warnings.append("사용량을 읽지 못함: " + (warning or " · ".join(unknown)) +
+                        f". 고치는 명령: {fix} --refresh 0 > <상태>/usage.json; route.py에 --usage <상태>/usage.json을 준다")
+    result.update(warnings=warnings, usage_source=source)
     if result["provider"] == "codex":
-        model = config.get("codex_review_model" if result["role"] == "review" else "codex_model")
-        if model is not None and (not isinstance(model, str) or not model.strip()):
-            sys.exit("route.py: routing.json의 모델 이름이 글자가 아님")
-        result["model"] = model
         blocked = codex_can_write(str(home / "tasks" / (args.task or "")), None if args.kind == "scout" else args.workspace)
         if not blocked and args.task and args.kind != "scout" and not args.workspace:
             blocked = "--workspace <작업 공간>을 줘야 Codex 작업자의 쓰기 범위에 brief가 없는지 볼 수 있다. 붙여서 다시 돌린다"

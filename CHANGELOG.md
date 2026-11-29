@@ -2,6 +2,8 @@
 
 ## 미정 — chief-of-staff 0.3
 
+- `chief-of-staff` — 모든 난이도에 Claude·GPT 후보를 두고 주간 상태·초기화 예상 잔량·현재 잔량을 비교한다. high를 Claude에 고정하던 분기를 없앴다. `routing.json`의 기존 Codex 모델 칸과 난이도별 후보 설정, 양쪽 후보·선정 이유 출력, 작성 공급자를 지정하는 독립 리뷰를 지원한다. `--usage` 생략 시 로컬 `usage.py`를 자동 읽고 실패·모름은 첫 줄 경고와 복구 명령, 가벼운 후보로 처리한다. Codex ship 인자는 `--approve-for-me`와 충돌하던 `-s workspace-write`를 빼고 결과 폴더 제한을 유지한다.
+
 **더함**
 - `chief-of-staff` — 작업마다 어느 공급자·모델·effort로 보낼지 스크립트가 정한다. `usage.py`가 Claude 주간·Fable 주간·Codex 주간 사용량과 빈 메모리를 읽고, `route.py`가 작업 종류 × 난이도(`high`·`mid`·`low`)의 기본 표에 한도 속도(이대로면 초기화 전에 닿나, 남나)를 얹어 고른다. Codex 작업자를 herdr로 띄우는 명령(쓸 수 있는 곳은 작업의 결과 폴더 `out`뿐이고 brief는 쓰지 못한다. 옮기지 않은 결과는 보고판이 `내 차례`에 올린다), brief의 `model` 칸, 빈 메모리 30% 아래면 띄우지 않기, 리셋권은 사용자에게 묻기만 하기, 도는 작업자를 옮겨도 되는 조건(`references/routing.md`)
 - `chief-of-staff` — `usage.py --line`: 사람이 읽는 사용량 한 줄(쓴 %·남은 %·리셋까지·값이 몇 시간 전 것인지·리셋권, 잰 시각). 인자 없이도 Claude Code가 받아 둔 사용량(`~/.claude.json`)에서 Claude 주간·Fable 주간·5시간 값을 읽는다. 순서는 `/usage` 화면 > 받아 둔 값 > 상태 줄이다(상태 줄 스크립트가 공식 값을 못 읽고 사흘 전 값을 그리던 일, 2026-11-29). `--refresh <분>`: 받아 둔 값이 그보다 오래됐으면 `claude -p /usage`(모델 호출 없음)와 `codex app-server`의 `account/rateLimits/read`로 지금 값을 받는다. JSON에 `claude_5h`·`resets`(Codex 리셋권 장 수·첫 만료, Claude는 안 쓴 것이 있나) 칸. 읽지 못한 값은 모름과 까닭
