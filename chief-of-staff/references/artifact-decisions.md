@@ -52,7 +52,7 @@ python3 -I chief-of-staff/scripts/artifact_decisions.py check publish.html
 
 `inject`는 토큰 스타일과 카드 연결 CSS를 키트에 함께 넣는다. 기존 본문 색은 작성자가 토큰을 쓰도록 만든다. `check`와 게시 훅은 활성 `<style>`에 표식 포함 토큰 블록이 파일과 그대로 같은지 검사한다(양끝 공백 제외). 주석·스크립트·template 안의 사본은 인정하지 않는다. 실패하면 붙일 파일을 한 줄로 알려 주며 추가 승인이나 대기는 없다. 설정이 있는데 깨졌거나 참조 파일을 못 읽으면 차단한다. 두 명령의 `--theme <설정.json>`으로 다른 호스트 설정을 검증할 수 있다.
 
-이는 토큰 블록의 일치 검사이며, 본문 전체가 토큰을 쓰는지나 뒤의 CSS가 토큰을 덮는지까지 판정하지 않는다. 테마 변경 뒤에는 페이지를 다시 빌드하거나 inject하고 검사한다. 결정 지문·메시지·기존 카드 구조 검사 규칙은 같다.
+`"strict_colors": true`를 설정하면 토큰 블록 밖의 `<style>`·`style=""`에서 #hex, rgb/rgba, hsl/hsla, CSS 이름 색을 차단하고 줄 번호와 값을 하나씩 알린다. 기본값은 false다. transparent·currentColor·inherit와 토큰을 참조하는 color-mix는 허용하며 주석·문자열·URL(data URI 포함)·SVG 그림 안은 제외한다. 결정 카드에 strict를 쓰면 card_css_file로 키트 색 변수를 전부 연결한다. 이 모드는 CSS 전용이며 외부 스타일시트·스크립트가 만드는 색이나 토큰 재정의를 완전히 판정하지 않는다. recommend가 `예.` 또는 `아니오.`처럼 답으로 시작하면 해당 단추에 `data-decision-primary="true"`를 붙인다. 자유로운 추천 문장을 답으로 추측하지 않는다. 성공 전송 상태에는 `data-decision-sent="true"`를 붙이며, 호스트 CSS가 표시를 정한다. 테마 변경 뒤에는 페이지를 다시 빌드하거나 inject하고 검사한다. 결정 지문·메시지·기존 카드 구조 검사 규칙은 같다.
 
 설정 JSON은 [README의 설치 조각](../README.md#artifact-결정-카드)을 쓴다. 자동 설치하지 않는다. 훅은 stdin의 `tool_name`, `tool_input`, 선택적인 `cwd`를 읽는다. 도구가 정확히 `Artifact`이고 action이 없거나 `publish`, `.html`이며 truthy `asset`이 아닐 때만 검사한다. 상대 경로는 `cwd` 기준이다. 실패는 stderr에 고치는 명령과 함께 쓰고 2로 끝난다. 다른 도구·asset·다른 action·HTML 아닌 파일은 0이다.
 

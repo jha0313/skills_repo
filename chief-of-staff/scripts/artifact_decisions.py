@@ -12,6 +12,12 @@ import shlex
 from string import Template
 import sys
 
+# -I omits the script directory; load the adjacent standard-library helper.
+import importlib.util
+_spec = importlib.util.spec_from_file_location("chief_css_colors", Path(__file__).with_name("css_colors.py"))
+_colors = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_colors)
+
 ASSETS = Path(__file__).resolve().parent.parent / "assets/decision-kit"
 START = "<!-- chief:decision-kit:start -->"
 END = "<!-- chief:decision-kit:end -->"
@@ -44,7 +50,10 @@ def load_theme(config=None):
         cards = read("card_css_file")
         if "</style" in cards.lower():
             raise ValueError("카드 CSS에는 style 종료 태그를 쓸 수 없습니다")
-    return {"tokens": tokens, "cards": cards, "config": str(path), "file": data["tokens_file"]}
+    if "strict_colors" in data and not isinstance(data["strict_colors"], bool):
+        raise ValueError("strict_colors는 boolean이어야 합니다")
+    return {"tokens": tokens, "cards": cards, "config": str(path), "file": data["tokens_file"],
+            "strict_colors": data.get("strict_colors", False)}
 
 
 def check_theme(source, theme):
@@ -53,9 +62,10 @@ def check_theme(source, theme):
     page = Page(source)
     styles = [n for n in page.nodes if n.tag == "style" and n.attrs.get("media", "").strip() in {"", "all", "screen"} and not any(
         a.tag in {"template", "svg"} and n.inside(a) for a in page.nodes)]
+    errors = _colors.check_colors(source, page, theme["tokens"]) if theme.get("strict_colors") else []
     if any(n.text().lstrip().startswith(theme["tokens"]) for n in styles):
-        return []
-    return [f'테마 검사: {theme["file"]}의 토큰 블록을 표식 포함 <style> 맨 앞에 그대로 붙이세요 (설정: {theme["config"]})']
+        return errors
+    return errors + [f'테마 검사: {theme["file"]}의 토큰 블록을 표식 포함 <style> 맨 앞에 그대로 붙이세요 (설정: {theme["config"]})']
 
 
 @dataclass
@@ -180,6 +190,9 @@ def inject(source, decisions, name, theme=None):
     theme_style = '<style id="chief-artifact-theme">' + theme["tokens"] + '</style>' if theme else ''
     card_css = (ASSETS / "decision-kit.css").read_text("utf-8")
     if theme:
+        if theme.get("strict_colors") and theme["cards"]:
+            # Host mappings replace the kit palette; keep all structural rules.
+            card_css = re.sub(r"--dk-[\w-]+\s*:\s*#[0-9a-fA-F]+\s*;", "", card_css)
         card_css += "\n" + theme["cards"]
     add(head, f'<meta charset="utf-8"><meta name="chief:decisions" content="{len(decisions)}">' + theme_style
         + '<style id="chief-decision-style">' + card_css + "</style>")
@@ -189,6 +202,10 @@ def inject(source, decisions, name, theme=None):
         card = template.substitute(id=d["id"], page=esc(name), fp=fingerprint(d["question"]), question=esc(d["question"]),
                                    recommend='<p class="chief-dk-recommend">추천: ' + esc(d["recommend"]) + '</p>' if d.get("recommend") else '')
         card = card.replace('class="chief-dk-card"', 'class="chief-dk chief-dk-card"', 1)
+        recommended = re.match(r"^(예|아니오)(?:[.\s·,:]|$)", d.get("recommend", "").strip())
+        if recommended:
+            action = 'data-decision-action="' + recommended[1] + '"'
+            card = card.replace(action, action + ' data-decision-primary="true"', 1)
         links.append(f'<a href="#chief-decision-{d["id"]}">{esc(d["id"])}</a>')
         if d.get("anchor"):
             anchors = [n for n in page.nodes if n.attrs.get("id") == d["anchor"]]

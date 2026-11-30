@@ -8,7 +8,11 @@
     try { return window.claude ? await window.claude.use('comments') : null; }
     catch (_) { return null; }
   }());
-  function status(card, text) { card.querySelector('[data-decision-status]').textContent = text; }
+  function status(card, text) {
+    const line = card.querySelector('[data-decision-status]');
+    line.textContent = text;
+    line.dataset.decisionSent = String(text.startsWith('보냄 '));
+  }
   function key(card) {
     return 'chief:decision:' + JSON.stringify([card.dataset.decisionPage, card.dataset.decisionId, card.dataset.decisionFp]);
   }

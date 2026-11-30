@@ -2136,6 +2136,83 @@ class ArtifactThemes(Base):
         self.assertNotIn("--dk-bg: var(--demo-bg)", first)
         self.assertEqual(self.cli("check", self.page).returncode, 0)
 
+    def strict(self, enabled=True):
+        self.theme()
+        data = json.loads(self.config.read_text())
+        data["strict_colors"] = enabled
+        self.config.write_text(json.dumps(data))
+        self.page = self.home / "colors.html"
+
+    def color_page(self, extra=""):
+        return '<meta name="chief:decisions" content="0">\n<style>' + self.tokens + '</style>\n' + extra
+
+    def test_strict_colors_defaults_off_and_explicit_false(self):
+        for enabled in (None, False):
+            if enabled is None:
+                self.theme()
+                self.page = self.home / "colors.html"
+            else:
+                data = json.loads(self.config.read_text())
+                data["strict_colors"] = False
+                self.config.write_text(json.dumps(data))
+            self.page.write_text(self.color_page('<style>p { color: red; background:#f00 }</style>'))
+            self.assertEqual(self.cli("check", self.page).returncode, 0)
+
+    def test_strict_colors_blocks_style_and_inline_with_exact_lines(self):
+        self.strict()
+        source = self.color_page('<style>\np { color: #f00; border: 1px solid rebeccapurple; }\np { background: rgb(1, 2, 3); color: hsl(0 0% 1%) }\n</style>\n<p style="color: navy; background:rgba(1,2,3,.2)">x</p>')
+        self.page.write_text(source)
+        result = self.cli("check", self.page)
+        self.assertEqual(result.returncode, 1)
+        for value in ("#f00", "rebeccapurple", "rgb(1, 2, 3)", "hsl(0 0% 1%)", "navy", "rgba(1,2,3,.2)"):
+            line = source[:source.index(value)].count("\n") + 1
+            self.assertIn(f"{line}줄 {value}", result.stderr)
+        self.assertEqual(self.hook(file_path=str(self.page)).returncode, 2)
+
+    def test_strict_colors_allows_tokens_effects_svg_and_data_uri(self):
+        self.strict()
+        extra = '''<style>
+#fff {color:var(--sv-text);background:color-mix(in oklab,var(--sv-accent) 42%,transparent)}
+p {color:currentColor; background:inherit; border-color:transparent;
+content:"red #abc"; background-image:url("data:image/svg+xml,<svg fill='red'/>" );}
+/* color: red; */
+</style><p style="color:var(--sv-text);width:12px">x</p>
+<svg fill="red" style="color:blue"><style>path{fill:#fff}</style><path style="fill:purple"/></svg>'''
+        self.page.write_text(self.color_page(extra))
+        result = self.cli("check", self.page)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_strict_colors_mix_literals_and_encoded_inline_are_blocked(self):
+        self.strict()
+        self.page.write_text(self.color_page('<style>p{color:color-mix(in srgb,var(--sv-text),red)}</style><p style="color:&#114;ed">x</p>'))
+        result = self.cli("check", self.page)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count("줄 red"), 2)
+
+    def test_strict_colors_inject_uses_host_mappings_and_recommendation(self):
+        self.strict()
+        self.page = self.home / "page.html"
+        first = self.injected()
+        self.assertEqual(self.cli("check", self.page).returncode, 0)
+        self.assertNotIn("#f7f9fc", first)
+        # Cosmetic recommendation marker must not alter question fingerprints.
+        data = json.loads(self.data.read_text())
+        data[0]["recommend"] = "아니오. 먼저 확인해요."
+        self.data.write_text(json.dumps(data, ensure_ascii=False))
+        result = self.cli("inject", self.page, "--decisions", self.data, "--name", "Demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('data-decision-action="아니오" data-decision-primary="true"', self.page.read_text())
+
+    def test_strict_colors_setting_requires_boolean(self):
+        self.strict()
+        data = json.loads(self.config.read_text())
+        data["strict_colors"] = "false"
+        self.config.write_text(json.dumps(data))
+        self.page.write_text(self.color_page())
+        result = self.cli("check", self.page)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("boolean", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
