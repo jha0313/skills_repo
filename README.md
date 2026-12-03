@@ -29,7 +29,7 @@ Claude Code 플러그인으로도 된다: `/plugin marketplace add jha0313/skill
 
 | 스킬 | 한 줄 | 확인한 것 |
 |---|---|---|
-| [chief-of-staff](chief-of-staff/README.md) | 여러 프로젝트를 비서실장 세션 하나에 맡기고, 오늘 볼 것 3개만 받는다 | 난이도마다 Claude·GPT 후보, 주간 여유로 라우팅. 상태 줄 원본 파일·사용량 캐시의 시각 비교와 60분 유효기간 검사. 영수증 없는 done 표시·high ship의 다른 공급자 리뷰·배운 것 20줄 문턱. 프로젝트 매니저 요약·사람 차례 개별 표시. 켠 저장소의 끝난 worktree·브랜치는 조건이 맞으면 묻지 않고 정리(기본 꺼짐) |
+| [chief-of-staff](chief-of-staff/README.md) | 여러 프로젝트를 비서실장 세션 하나에 맡기고, 오늘 볼 것 3개만 받는다 | 난이도마다 Claude·GPT 후보, 주간 여유로 라우팅. 상태 줄 원본 파일·사용량 캐시의 시각 비교와 60분 유효기간 검사. 영수증 없는 done 표시·high ship의 다른 공급자 리뷰·배운 것 20줄 문턱. 프로젝트 매니저 요약·사람 차례 개별 표시. 켠 저장소의 닫힌 작업 worktree·로컬 브랜치는 조건이 맞으면 묻지 않고 정리(기본 꺼짐, 원격 브랜치는 묻는다) |
 | [workflow-orchestrator](workflow-orchestrator/README.md) | 한 작업을 조사·계획·구현·검증·리뷰로 나눠 끝까지 위임한다 | 행동 평가 사례 10개 |
 
 ### 검증한다 — "통과했다는데 정말?"

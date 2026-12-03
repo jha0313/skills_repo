@@ -2215,14 +2215,29 @@ content:"red #abc"; background-image:url("data:image/svg+xml,<svg fill='red'/>" 
 
 
 CLEANUP = SKILL / "scripts" / "cleanup.py"
-FAKE_GH = """#!/bin/sh
-[ -f "$GH_FAKE/fail" ] && { echo "gh: not logged in" >&2; exit 1; }
-case "$1 $2" in
-  "api user") cat "$GH_FAKE/user" ;;
-  "pr list") cat "$GH_FAKE/prs.json" ;;
-  *) exit 1 ;;
-esac
-"""
+REPO = "example.com/acme/web"
+# 실제 gh처럼 --repo의 저장소, --head, --state, --limit만큼만 돌려준다. --repo가 없으면 실패한다.
+FAKE_GH = r'''import json, os, sys
+fake, args = os.environ["GH_FAKE"], sys.argv[1:]
+with open(os.path.join(fake, "calls.log"), "a") as log:
+    log.write(" ".join(args) + "\n")
+if os.path.exists(os.path.join(fake, "fail")):
+    sys.exit("gh: not logged in")
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+if args[:1] == ["api"] and opt("--hostname") == "example.com" and "user" in args:
+    print(open(os.path.join(fake, "user")).read().strip())
+elif args[:2] == ["pr", "list"] and opt("--repo"):
+    if os.path.exists(os.path.join(fake, "raw")):
+        print(open(os.path.join(fake, "raw")).read())
+        sys.exit(0)
+    state = opt("--state", "open")
+    rows = [p for p in json.load(open(os.path.join(fake, "prs.json")))
+            if p["repo"] == opt("--repo") and p["headRefName"] == opt("--head") and state in ("all", p["state"].lower())]
+    print(json.dumps([{k: p[k] for k in opt("--json").split(",")} for p in rows[:int(opt("--limit", "30"))]]))
+else:
+    sys.exit("gh: no repository or unknown command")
+'''
 
 
 class Cleanup(Base):
@@ -2233,20 +2248,23 @@ class Cleanup(Base):
         self.aux = Path(tempfile.mkdtemp(prefix="chief-clean-"))
         self.addCleanup(shutil.rmtree, self.aux, True)
         (self.aux / "bin").mkdir()
-        (self.aux / "bin/gh").write_text(FAKE_GH)
+        (self.aux / "bin/gh").write_text(f"#!{sys.executable}\n{FAKE_GH}")
         (self.aux / "bin/gh").chmod(0o755)
         self.fake = self.aux / "gh"
         self.fake.mkdir()
         (self.fake / "user").write_text("me\n")
         self.prs = []
         self.env = {**os.environ, "PATH": f"{self.aux / 'bin'}{os.pathsep}{os.environ['PATH']}", "GH_FAKE": str(self.fake),
-                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t",
-                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t"}
+                    "GH_REPO": "example.com/someone/else", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t"}
         self.origin, self.proj = self.aux / "origin.git", self.aux / "proj"
         (self.home / "worktrees").mkdir()
         (self.home / "tasks").mkdir()
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], env=self.env, check=True)
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.proj)], env=self.env, check=True, capture_output=True)
+        # origin 주소는 호스트/소유자/저장소 꼴로 적고, 실제 전송만 임시 저장소로 돌린다.
+        self.git(self.proj, "config", f"url.{self.origin}.insteadOf", f"https://{REPO}.git")
+        self.git(self.proj, "config", "remote.origin.url", f"https://{REPO}.git")
         self.git(self.proj, "checkout", "-q", "-b", "main")
         self.commit(self.proj, "README.md")
         self.git(self.proj, "push", "-q", "-u", "origin", "main")
@@ -2264,6 +2282,12 @@ class Cleanup(Base):
     def save_prs(self):
         (self.fake / "prs.json").write_text(json.dumps(self.prs))
 
+    def pr(self, branch, head, state="MERGED", author="me", repo=REPO, cross=False):
+        n = len(self.prs) + 1
+        self.prs.append({"repo": repo, "number": n, "state": state, "url": f"https://{repo}/pull/{n}", "headRefName": branch,
+                         "headRefOid": head, "isCrossRepository": cross, "author": {"login": author}})
+        self.save_prs()
+
     def ship(self, tid, merged=True, upstream=True, closed="2026-01-16 머지됨", author="me", state=None):
         """worktree에서 커밋 하나를 올리고, merged면 main에 squash로 합친 뒤 MERGED인 PR을 가짜 gh에 넣는다."""
         wt, branch = self.home / "worktrees" / tid, f"chief/{tid}"
@@ -2275,10 +2299,7 @@ class Cleanup(Base):
             self.git(self.proj, "commit", "-q", "-m", f"{tid} (#1)")
             self.git(self.proj, "push", "-q", "origin", "main")
         if merged or state:
-            self.prs.append({"number": len(self.prs) + 1, "state": state or "MERGED", "url": f"https://example.com/acme/web/pull/{len(self.prs) + 1}",
-                             "headRefName": branch, "headRefOid": head, "baseRefName": "main", "isCrossRepository": False,
-                             "author": {"login": author}})
-            self.save_prs()
+            self.pr(branch, head, state or "MERGED", author)
         self.task(tid, DONE, kind="ship", workspace=f"{wt} (브랜치 {branch}, origin/main에서)", **({"closed": closed} if closed else {}))
         return wt, branch, head
 
@@ -2299,23 +2320,31 @@ class Cleanup(Base):
     def skipped(self, out):
         return re.search(r"^== 건너뜀 \(\d+\)\n((?:  .*\n?)*)", out, re.M)[1]
 
+    def inside(self):
+        """스크립트를 불러와 판정과 지우기 사이에 상태를 바꿔 본다. 가짜 gh와 임시 저장소 환경은 그대로다."""
+        import cleanup
+        env = mock.patch.dict(os.environ, self.env)
+        env.start()
+        self.addCleanup(env.stop)
+        return cleanup, cleanup.Judge(self.home)
+
     def test_merged_and_clean_is_listed_then_removed_with_one_decision_line(self):
         self.on()
         wt, branch, head = self.ship("pay-fix", upstream=False)
         listed = self.cli()
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertRegex(listed.stdout, r"== 정리 가능 \(1\)\n  - pay-fix · .*chief/pay-fix · 근거: PR https://example.com/acme/web/pull/1 MERGED head "
-                         + head + r" · 지울 것: worktree, 로컬 브랜치, 원격 브랜치 · 묻지 않고: 켜짐")
+                         + head + r" · 지울 것: worktree, 로컬 브랜치 · 원격 브랜치 origin/chief/pay-fix은\(는\) 지우지 않음\(물어야 함\) · 묻지 않고: 켜짐")
         self.assertTrue(wt.is_dir())
         done = self.cli("--apply")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("정리함 1개 · 멈춤 0개 · 물어야 함 0개 · 건너뜀 0개", done.stdout)
+        self.assertIn("정리함 1개 · 멈춤 0개 · 물어야 함 0개 · 건너뜀 0개 · 남은 원격 브랜치 1개(물어야 함)", done.stdout)
         self.assertFalse(wt.exists())
         self.assertNotIn(branch, self.local())
-        self.assertNotIn(branch, self.remote())
-        self.assertIn("main", self.remote())
+        self.assertIn(branch, self.remote())   # 원격 브랜치는 묻지 않고 지우지 않는다
         self.assertRegex(done.stdout, r"worktree remove \S+ → 종료 코드 0")
-        self.assertRegex(done.stdout, r"branch -D chief/pay-fix → 종료 코드 0")   # squash라 -d가 거부된 뒤에만
+        self.assertIn(f"update-ref -d refs/heads/chief/pay-fix {head} → 종료 코드 0", done.stdout)   # 판정한 커밋일 때만 지워지는 명령
+        self.assertNotIn("push", done.stdout)
         self.assertNotIn("--force", done.stdout)
         self.assertTrue((self.home / "tasks/pay-fix/brief.md").is_file())
         self.assertTrue((self.home / "tasks/pay-fix/result.md").is_file())
@@ -2323,15 +2352,28 @@ class Cleanup(Base):
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], r"^- \d{4}-\d\d-\d\d \d\d:\d\d acme-web/pay-fix 자동 정리\(delete\) \| 규칙: \d{4}-\d\d-\d\d \d\d:\d\d \| 대상: worktree \S+ · 브랜치 chief/pay-fix"
                          r" \| 근거: PR https://example.com/acme/web/pull/1 MERGED head " + head + " · 로컬 head " + head +
-                         r" \| 결과: worktree 지움 · 로컬 브랜치 지움\(-D\) · 원격 브랜치 지움$")
+                         r" \| 결과: worktree 지움 · 로컬 브랜치 지움 · 원격 브랜치 origin/chief/pay-fix은 남김$")
 
-    def test_plain_delete_is_enough_when_the_branch_tracks_its_remote(self):
+    def test_pr_is_read_only_from_the_repository_origin_names(self):
+        """PR을 읽는 저장소를 origin 주소로 고정한다. GH_REPO나 기본 저장소, 다른 저장소의 같은 이름 브랜치를 따르지 않는다."""
         self.on()
-        self.ship("pay-fix")
+        wt, branch, _ = self.ship("pay-fix", merged=False, closed="2026-01-16")
+        later = self.commit(wt, "local-only.txt")
+        self.pr(branch, later, repo="example.com/someone/else")
         done = self.cli("--apply")
-        self.assertIn("branch -d chief/pay-fix → 종료 코드 0", done.stdout)
-        self.assertNotIn("branch -D", done.stdout)
-        self.assertEqual(self.local(), ["main"])
+        self.assertIn("origin의 어느 브랜치에도 없는 커밋이 있음", self.skipped(done.stdout))
+        self.assertTrue(wt.is_dir())
+        calls = [x for x in (self.fake / "calls.log").read_text().splitlines() if x.startswith("pr list")]
+        self.assertTrue(calls and all(f"--repo {REPO} --head {branch}" in x for x in calls), calls)
+
+    def test_origin_that_does_not_name_one_repository_is_skipped(self):
+        self.on()
+        wt, _, _ = self.ship("pay-fix")
+        for bad in (["config", "remote.origin.url", str(self.origin)], ["config", "--add", "remote.origin.url", f"https://{REPO}.git"]):
+            self.git(self.proj, *bad)
+            done = self.cli("--apply")
+            self.assertIn("어느 저장소의 PR을 볼지 모름", self.skipped(done.stdout), bad)
+            self.assertTrue(wt.is_dir())
 
     def test_off_by_default_nothing_is_removed_without_asking(self):
         wt, branch, _ = self.ship("pay-fix")
@@ -2341,7 +2383,6 @@ class Cleanup(Base):
         self.assertIn("정리함 0개 · 멈춤 0개 · 물어야 함 1개", done.stdout)
         self.assertTrue(wt.is_dir())
         self.assertIn(branch, self.local())
-        self.assertIn(branch, self.remote())
         self.on()
         self.assertEqual(self.cli("off", "--repo", self.proj, "--said", "이제 꺼").returncode, 0)
         self.assertIn("물어야 함 1개", self.cli("--apply").stdout)
@@ -2359,6 +2400,20 @@ class Cleanup(Base):
             self.assertIn("정리함 0개", done.stdout, bad)
             self.assertTrue(wt.is_dir())
 
+    def test_base_branch_is_stored_by_its_short_name_and_must_exist(self):
+        self.git(self.proj, "branch", "chief/base", "main")
+        self.on("refs/heads/chief/base")
+        rules = json.loads((self.home / "cleanup.json").read_text("utf-8"))["repos"]
+        self.assertEqual([r["base"] for r in rules.values()], ["chief/base"])
+        wt = self.home / "worktrees/base"
+        self.git(self.proj, "worktree", "add", "-q", str(wt), "chief/base")
+        self.git(wt, "push", "-q", "-u", "origin", "chief/base")
+        self.task("base", DONE, kind="ship", workspace=str(wt), closed="2026-01-16")
+        self.assertIn("브랜치 chief/base은(는) 기준 브랜치임", self.skipped(self.cli("--apply").stdout))
+        self.assertTrue(wt.is_dir())
+        for bad in ("no-such-branch", "refs/tags/v1"):
+            self.assertEqual(self.cli("on", "--repo", self.proj, "--base", bad, "--said", "켜").returncode, 2, bad)
+
     def test_uncommitted_and_untracked_changes_are_skipped(self):
         self.on()
         dirty, _, _ = self.ship("dirty")
@@ -2371,6 +2426,19 @@ class Cleanup(Base):
         self.assertTrue(dirty.is_dir() and extra.is_dir())
         self.assertEqual(sorted(self.local()), ["chief/dirty", "chief/extra", "main"])
 
+    def test_edits_hidden_from_git_status_are_held(self):
+        """assume-unchanged·skip-worktree 표시가 붙은 추적 파일의 수정은 git status에 안 나온다."""
+        self.on()
+        for tid, flag in (("assumed", "--assume-unchanged"), ("sparse", "--skip-worktree")):
+            wt, _, _ = self.ship(tid)
+            self.git(wt, "update-index", flag, f"{tid}.txt")
+            (wt / f"{tid}.txt").write_text("커밋하지 않은 수정")
+            self.assertEqual(self.git(wt, "status", "--porcelain"), "")
+        done = self.cli("--apply")
+        self.assertEqual(self.skipped(done.stdout).count("git status가 보지 않는 표시"), 2)
+        self.assertIn("정리함 0개", done.stdout)
+        self.assertEqual((self.home / "worktrees/assumed/assumed.txt").read_text(), "커밋하지 않은 수정")
+
     def test_commit_that_exists_only_locally_is_skipped(self):
         self.on()
         wt, branch, _ = self.ship("pay-fix")
@@ -2379,105 +2447,157 @@ class Cleanup(Base):
         self.assertIn("로컬에만 있는 커밋이 있음", self.skipped(done.stdout))
         self.assertTrue(wt.is_dir())
         self.assertIn(branch, self.local())
-        self.assertIn(branch, self.remote())
-
-    def test_remote_branch_stays_when_its_head_is_not_the_pr_head(self):
-        self.on()
-        wt, branch, head = self.ship("pay-fix")
-        other = self.aux / "other"
-        subprocess.run(["git", "clone", "-q", "-b", branch, str(self.origin), str(other)], env=self.env, check=True, capture_output=True)
-        self.commit(other, "someone-else.txt")
-        self.git(other, "push", "-q", "origin", branch)
-        self.assertIn("달라 원격 브랜치는 남김", self.cli().stdout)
-        done = self.cli("--apply")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertNotIn("push origin --delete", done.stdout)
-        self.assertFalse(wt.exists())
-        self.assertNotIn(branch, self.local())
-        self.assertIn(branch, self.remote())
 
     def test_open_task_on_the_same_workspace_is_skipped(self):
         self.on()
         wt, _, _ = self.ship("pay-fix")
         self.task("pay-more", None, kind="ship", workspace=str(wt))
         done = self.cli("--apply")
-        self.assertIn("열린 작업 pay-more이(가) 같은 작업 공간을 씀", self.skipped(done.stdout))
+        self.assertIn("닫히지 않은 작업 pay-more이(가) 이 작업 공간을 씀", self.skipped(done.stdout))
         self.assertTrue(wt.is_dir())
+
+    def test_task_that_is_not_closed_is_skipped_even_when_its_pr_is_merged(self):
+        """머지된 뒤 같은 작업 공간에서 이어 하는 작업의 산출물을 지우지 않는다."""
+        self.on()
+        wt, _, _ = self.ship("pay-fix", closed=None)
+        done = self.cli("--apply")
+        self.assertIn("닫히지 않은 작업 pay-fix이(가) 이 작업 공간을 씀", self.skipped(done.stdout))
+        self.assertTrue(wt.is_dir())
+
+    def test_only_the_exact_workspace_path_makes_a_task_the_owner(self):
+        self.on()
+        wt, _, _ = self.ship("example")
+        brief = self.home / "tasks/example/brief.md"
+        text = brief.read_text("utf-8")
+        for other in ("/other/worktrees/example.v2", f"{self.home}/worktrees/elsewhere/../example-2", f"{self.home}/worktrees/example/../other"):
+            brief.write_text(re.sub(r"^workspace: .*$", f"workspace: {other}", text, flags=re.M), "utf-8")
+            self.assertIn("이 경로를 쓰는 작업 기록이 없음", self.skipped(self.cli("--apply").stdout), other)
+            self.assertEqual(self.cli("--task", "example").returncode, 2, other)
+        brief.write_text(text, "utf-8")
+        self.task("loose", None, kind="ship", workspace="worktrees/example (상대 경로로 적음)")
+        self.assertIn("열린 작업 loose의 workspace가 이 이름을 가리키는 듯함", self.skipped(self.cli("--apply").stdout))
+        self.assertTrue(wt.is_dir())
+
+    def test_unreadable_or_missing_brief_removes_nothing(self):
+        self.on()
+        wt, _, _ = self.ship("pay-fix")
+        (self.home / "tasks/broken/brief.md").mkdir(parents=True)
+        self.assertIn("brief를 읽지 못한 작업이 있음(broken)", self.skipped(self.cli("--apply").stdout))
+        shutil.rmtree(self.home / "tasks/broken")
+        other, _, _ = self.ship("other")
+        (self.home / "tasks/other/brief.md").unlink()
+        done = self.cli("--apply")
+        self.assertIn("tasks/other/에 brief.md가 없어", self.skipped(done.stdout))
+        self.assertIn("정리함 1개", done.stdout)
+        self.assertTrue(other.is_dir())
+        self.assertFalse(wt.exists())
 
     def test_open_pr_and_other_authors_are_skipped(self):
         self.on()
         theirs, _, _ = self.ship("theirs", author="someone")
         again, branch, head = self.ship("again")
-        self.prs.append({**self.prs[-1], "number": 9, "state": "OPEN", "url": "https://example.com/acme/web/pull/9"})
-        self.save_prs()
+        for _ in range(100):   # 열린 PR이 닫힌 PR 100개 뒤에 있어도 놓치지 않는다
+            self.pr(branch, head, "CLOSED")
+        self.pr(branch, head, "OPEN")
         out = self.skipped(self.cli("--apply").stdout)
         self.assertIn("PR 작성자(someone)가 gh 사용자(me)와 다름", out)
-        self.assertIn("같은 브랜치의 열린 PR이 있음: https://example.com/acme/web/pull/9", out)
+        self.assertIn(f"같은 브랜치의 열린 PR이 있음: {self.prs[-1]['url']}", out)
         self.assertTrue(theirs.is_dir() and again.is_dir())
 
-    def test_paths_outside_base_branch_and_non_chief_branches_are_skipped(self):
-        self.on("chief/base")
+    def test_pr_list_that_may_be_cut_off_is_not_trusted(self):
+        self.on()
+        wt, branch, head = self.ship("pay-fix")
+        for _ in range(100):
+            self.pr(branch, head)
+        self.assertIn("merged PR이 100개 이상이라 다 읽지 못함", self.skipped(self.cli("--apply").stdout))
+        self.assertTrue(wt.is_dir())
+
+    def test_malformed_gh_answers_never_qualify_a_branch(self):
+        """JSON으로는 읽히지만 틀에 어긋난 응답. headRefOid가 'HEAD'면 git이 로컬 HEAD로 풀어 조상 검사를 통과시킨다."""
+        self.on()
+        wt, branch, head = self.ship("pay-fix")
+        self.commit(wt, "local-only.txt")
+        good = {"number": 1, "state": "MERGED", "url": "https://example.com/acme/web/pull/1", "headRefName": branch,
+                "headRefOid": head, "isCrossRepository": False, "author": {"login": "me"}}
+        for bad in ({}, [{**good, "headRefOid": "HEAD"}], [{**good, "headRefOid": head[:12]}], [{**good, "isCrossRepository": None}],
+                    [{**good, "state": "merged"}], [{**good, "headRefName": "chief/other"}], [{**good, "number": "1"}], [None]):
+            (self.fake / "raw").write_text(json.dumps(bad))
+            done = self.cli("--apply")
+            self.assertIn("gh 출력이 틀에 맞지 않음", self.skipped(done.stdout), bad)
+            self.assertTrue(wt.is_dir())
+            self.assertIn(branch, self.local())
+
+    def test_paths_outside_and_non_chief_branches_are_skipped(self):
+        self.on()
         outside = self.aux / "outside"
         self.git(self.proj, "worktree", "add", "-q", str(outside), "-b", "chief/outside", "main")
         (self.home / "worktrees/outside").symlink_to(outside)
         self.task("outside", DONE, kind="ship", workspace=str(self.home / "worktrees/outside"), closed="2026-01-16")
-        self.task("elsewhere", DONE, kind="ship", workspace=str(outside), closed="2026-01-16")
-        for tid, branch in (("feature", "feature/x"), ("base", "chief/base")):
-            wt = self.home / "worktrees" / tid
-            self.git(self.proj, "worktree", "add", "-q", str(wt), "-b", branch, "main")
-            self.git(wt, "push", "-q", "-u", "origin", branch)
-            self.task(tid, DONE, kind="ship", workspace=str(wt), closed="2026-01-16")
+        wt = self.home / "worktrees/feature"
+        self.git(self.proj, "worktree", "add", "-q", str(wt), "-b", "feature/x", "main")
+        self.git(wt, "push", "-q", "-u", "origin", "feature/x")
+        self.task("feature", DONE, kind="ship", workspace=str(wt), closed="2026-01-16")
         clone = self.home / "worktrees/clone"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(clone)], env=self.env, check=True, capture_output=True)
         self.task("clone", DONE, kind="ship", workspace=str(clone), closed="2026-01-16")
         (self.home / "worktrees/orphan").mkdir()
         done = self.cli("--apply")
         out = self.skipped(done.stdout)
-        self.assertIn("정리함 0개 · 멈춤 0개 · 물어야 함 0개 · 건너뜀 5개", done.stdout)
-        for why in ("worktrees/ 밖을 가리킴", "브랜치 feature/x은(는) chief/로 시작하지 않음", "브랜치 chief/base은(는) 기준 브랜치임",
-                    "저장소 자체임", "이 경로를 쓰는 작업 기록이 없음"):
+        self.assertIn("정리함 0개 · 멈춤 0개 · 물어야 함 0개 · 건너뜀 4개", done.stdout)
+        for why in ("worktrees/ 바로 아래 폴더가 아님", "브랜치 feature/x은(는) chief/로 시작하지 않음", "저장소 자체임", "이 경로를 쓰는 작업 기록이 없음"):
             self.assertIn(why, out)
-        self.assertNotIn("elsewhere", done.stdout)
-        self.assertTrue(outside.is_dir() and clone.is_dir())
-        self.assertEqual(sorted(self.remote()), ["chief/base", "feature/x", "main"])
-        self.assertEqual(sorted(self.local()), ["chief/base", "chief/outside", "feature/x", "main"])
+        self.assertTrue(outside.is_dir() and clone.is_dir() and wt.is_dir())
+        self.assertEqual(sorted(self.local()), ["chief/outside", "feature/x", "main"])
 
-    def test_gh_failure_and_missing_pr_are_skipped_with_the_reason(self):
+    def test_linked_worktrees_folder_is_refused(self):
+        """worktrees/ 자체가 링크면 그 목적지 아래(사용자의 다른 worktree, tasks/)가 대상이 된다."""
         self.on()
-        opened, _, _ = self.ship("opened", merged=False, closed=None)
+        real = self.aux / "users-own"
+        real.mkdir()
+        wt = real / "pay-fix"
+        self.git(self.proj, "worktree", "add", "-q", str(wt), "-b", "chief/pay-fix", "main")
+        self.git(wt, "push", "-q", "-u", "origin", "chief/pay-fix")
+        (self.home / "worktrees").rmdir()
+        (self.home / "worktrees").symlink_to(real)
+        self.task("pay-fix", DONE, kind="ship", workspace=str(self.home / "worktrees/pay-fix"), closed="2026-01-16")
+        done = self.cli("--apply")
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("링크다", done.stderr)
+        self.assertTrue(wt.is_dir())
+        cleanup, judge = self.inside()
+        self.assertIn("바로 아래 폴더가 아님", judge.look("pay-fix")["why"])
+
+    def test_gh_failure_and_unpushed_commits_are_skipped_with_the_reason(self):
+        self.on()
         unpushed, _, _ = self.ship("unpushed", merged=False, closed="2026-01-16 취소")
         self.commit(unpushed, "local.txt")
-        out = self.skipped(self.cli("--apply").stdout)
-        self.assertIn("opened · ", out)
-        self.assertIn("작업이 열려 있고 머지된 PR이 없음", out)
-        self.assertIn("PR 없이 닫힌 작업인데 원격에 없는 커밋이 있음", out)
+        self.assertIn("머지된 PR이 없는데 지금 origin의 어느 브랜치에도 없는 커밋이 있음", self.skipped(self.cli("--apply").stdout))
         (self.fake / "fail").write_text("")
-        out = self.skipped(self.cli("--apply").stdout)
-        self.assertEqual(out.count("PR을 읽지 못함: gh: not logged in"), 2)
-        self.assertTrue(opened.is_dir() and unpushed.is_dir())
-        self.assertEqual(sorted(self.remote()), ["chief/opened", "chief/unpushed", "main"])
+        self.assertIn("열린 PR을 읽지 못함: gh: not logged in", self.skipped(self.cli("--apply").stdout))
+        self.assertTrue(unpushed.is_dir())
+        self.assertEqual(sorted(self.remote()), ["chief/unpushed", "main"])
 
-    def test_closed_task_without_pr_keeps_the_remote_branch(self):
+    def test_closed_task_without_pr_is_removed_when_its_commit_is_on_origin(self):
         self.on()
-        dropped, branch, _ = self.ship("dropped", merged=False, closed="2026-01-16 취소", state="CLOSED")
+        dropped, branch, head = self.ship("dropped", merged=False, closed="2026-01-16 취소", state="CLOSED")
         scout = self.home / "worktrees/slow-api"
         self.git(self.proj, "worktree", "add", "-q", "--detach", str(scout), "main")
         self.task("slow-api", DONE, kind="scout", workspace=str(scout), closed="2026-01-16 보고함")
         done = self.cli("--apply")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("정리함 2개", done.stdout)
-        self.assertIn("머지된 PR이 없어 원격 브랜치는 남김", done.stdout)
-        self.assertNotIn("branch -D", done.stdout)
+        self.assertIn(f"update-ref -d refs/heads/{branch} {head} → 종료 코드 0", done.stdout)
         self.assertFalse(dropped.exists() or scout.exists())
         self.assertEqual(self.local(), ["main"])
         self.assertIn(branch, self.remote())
+        self.assertNotIn('[branch "chief/dropped"]', (self.proj / ".git/config").read_text())   # 추적 설정도 남기지 않는다
 
     def test_stale_remote_tracking_ref_does_not_count_as_pushed(self):
         """원격 브랜치가 그새 지워졌으면 로컬의 origin/… 기록만으로 '원격에 있다'고 보지 않는다."""
         self.on()
         wt, branch, _ = self.ship("dropped", merged=False, closed="2026-01-16 취소")
         self.git(self.origin, "branch", "-D", branch)
-        self.assertIn("원격에 없는 커밋이 있음", self.skipped(self.cli("--apply").stdout))
+        self.assertIn("origin의 어느 브랜치에도 없는 커밋이 있음", self.skipped(self.cli("--apply").stdout))
         self.assertTrue(wt.is_dir())
 
     def test_process_running_in_the_worktree_is_skipped(self):
@@ -2491,19 +2611,78 @@ class Cleanup(Base):
         self.assertIn(str(worker.pid), out)
         self.assertTrue(wt.is_dir())
 
-    def test_unknown_process_list_removes_nothing(self):
-        import cleanup
+    def test_process_list_that_is_unknown_or_partial_means_busy(self):
+        cleanup, judge = self.inside()
         self.on()
         self.ship("pay-fix")
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(cleanup, "busy_dirs", return_value=None):
-            verdict = cleanup.Judge(self.home).look("pay-fix")
+        with mock.patch.object(cleanup, "busy_dirs", return_value=None):
+            verdict = judge.look("pay-fix")
         self.assertFalse(verdict["ok"])
         self.assertIn("확인하지 못함", verdict["why"])
+        for answer in ((1, "p1\nfcwd\nn/", ""), (0, "p1\nfcwd\nn/\nlsof: garbage", ""), (0, "", ""), (None, "", "없음")):
+            with mock.patch.object(cleanup, "run", return_value=answer):
+                self.assertIsNone(cleanup.lsof_dirs(), answer)
+        with mock.patch.object(cleanup, "run", return_value=(0, "p12\nfcwd\nn/tmp/x", "")):
+            self.assertEqual(cleanup.lsof_dirs(), {"12": "/tmp/x"})
+        proc = self.aux / "proc"
+        (proc / "7").mkdir(parents=True)   # 내 프로세스인데 현재 폴더를 읽지 못함(cwd가 링크가 아님)
+        (proc / "7/cwd").write_text("")
+        self.assertIsNone(cleanup.proc_dirs(proc))
+
+    def test_state_that_changes_after_the_verdict_stops_the_removal(self):
+        """판정과 지우기 사이: HEAD가 움직임, 세션이 붙음, 꺼짐. 지우기 직전에 다시 읽어 멈춘다."""
+        cleanup, judge = self.inside()
+        self.on()
+        wt, branch, head = self.ship("pay-fix")
+        verdict = judge.look("pay-fix")
+        self.assertTrue(verdict["ok"], verdict)
+        later = self.commit(wt, "after-verdict.txt")
+        self.assertIn("HEAD나 켠 값이 판정 때와 다름", cleanup.remove(judge, verdict, lambda _: None)[1])
+        self.git(wt, "reset", "-q", "--hard", head)
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=wt)
+        self.assertIn("도는 프로세스가 있음", cleanup.remove(judge, verdict, lambda _: None)[1])
+        worker.kill()
+        worker.wait()
+        self.assertEqual(self.cli("off", "--repo", self.proj, "--said", "꺼").returncode, 0)
+        self.assertIn("HEAD나 켠 값이 판정 때와 다름", cleanup.remove(judge, verdict, lambda _: None)[1])
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(self.git(self.proj, "rev-parse", branch), head)
+        self.assertEqual(self.git(self.proj, "cat-file", "-t", later), "commit")
+
+    def test_branch_that_moves_during_removal_is_kept(self):
+        """worktree를 지운 뒤 브랜치가 새 커밋으로 움직였으면 그 브랜치는 지워지지 않는다(판정한 커밋에 묶인 삭제)."""
+        cleanup, judge = self.inside()
+        self.on()
+        wt, branch, head = self.ship("pay-fix")
+        verdict = judge.look("pay-fix")
+        newer = self.git(self.proj, "commit-tree", "-p", head, "-m", "판정 뒤에 생긴 커밋", f"{head}^{{tree}}")
+        real = cleanup.git
+
+        def racing(where, *args):
+            if args[:2] == ("update-ref", "-d"):
+                self.git(self.proj, "update-ref", f"refs/heads/{branch}", newer)
+            return real(where, *args)
+        with mock.patch.object(cleanup, "git", racing):
+            done, stuck = cleanup.remove(judge, verdict, lambda _: None)
+        self.assertEqual(done, ["worktree 지움"])
+        self.assertIn("로컬 브랜치가 판정 뒤에 움직였거나", stuck)
+        self.assertEqual(self.git(self.proj, "rev-parse", branch), newer)
+
+    def test_unknown_branch_state_is_not_treated_as_detached(self):
+        cleanup, judge = self.inside()
+        self.on()
+        self.ship("pay-fix")
+        real = cleanup.git
+        with mock.patch.object(cleanup, "git", lambda where, *a: (128, "", "fatal") if a[:1] == ("symbolic-ref",) else real(where, *a)):
+            verdict = judge.look("pay-fix")
+        self.assertFalse(verdict["ok"])
+        self.assertIn("어느 브랜치인지 읽지 못함", verdict["why"])
 
     def test_dry_run_changes_nothing(self):
         self.on()
         self.ship("pay-fix")
         self.ship("dirty")[0].joinpath("x.txt").write_text("x")
+        (self.fake / "calls.log").write_text("")
 
         def snapshot():
             files = {str(p): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else b"")
@@ -2539,7 +2718,6 @@ class Cleanup(Base):
         self.assertTrue(locked.is_dir())
         self.assertFalse(fine.exists())
         self.assertIn(branch, self.local())
-        self.assertIn(branch, self.remote())
         self.assertIn("결과: 지운 것 없음 · 멈춤: worktree 지우기가 거부됨", (self.home / "decisions.md").read_text("utf-8"))
 
     def test_missing_state_folder_is_an_error(self):
@@ -2557,24 +2735,25 @@ class CleanupDocs(unittest.TestCase):
         skill = self.read("SKILL.md")
         step6 = skill.split("### 6.")[1].split("### 7.")[0]
         self.assertIn("**매번** 묻는다", step6)
-        for need in ("`cleanup.py`", "기본은 꺼짐", "references/dispatch.md#치우기"):
+        for need in ("`cleanup.py`", "기본은 꺼짐", "references/dispatch.md#치우기", "로컬 브랜치"):
             self.assertIn(need, step6.splitlines()[1], need)
         step7 = skill.split("### 7.")[1].split("## 근거")[0]
-        for need in ("scripts/cleanup.py", "`--apply`", "정리함 N개", "세션 닫기는"):
+        for need in ("scripts/cleanup.py", "`--apply`", "정리함 N개", "세션 닫기", "원격 브랜치"):
             self.assertIn(need, step7, need)
         self.assertIn("`cleanup.py --apply`", skill.split("## 언제 쓰나")[0])
 
     def test_cleanup_rules_say_default_off_conditions_and_what_still_asks(self):
         rules = self.read("references/dispatch.md").split("## 치우기")[1]
         for need in ("기본은 꺼짐", "cleanup.py on --repo", "cleanup.py off --repo", "/cleanup.json`", "`MERGED`", "`headRefOid`", "`chief/`",
-                     "기준 브랜치", "`tasks/<id>/`", "무시되는 파일", "세션을 닫을지는 매번", "정리함 N개", "`--force`", "`decisions.md`"):
+                     "기준 브랜치", "`tasks/<id>/`", "무시되는 파일", "세션을 닫을지는 매번", "정리함 N개", "`--force`", "`decisions.md`",
+                     "원격 브랜치는 지우지 않는다", "`git update-ref -d", "모두 닫혔다", "`--repo`", "assume-unchanged", "누구나 켤 수 있다"):
             self.assertIn(need, rules, need)
 
-    def test_script_never_forces_and_reads_only_until_apply(self):
+    def test_script_has_no_outward_or_forced_command(self):
         code = self.read("scripts/cleanup.py")
-        self.assertNotIn('"--force', code)
-        self.assertNotIn("rmtree", code)
-        self.assertEqual(code.count('"-D"'), 1)
+        for banned in ('"push"', '"--force', '"-D"', "rmtree", '"fetch"'):
+            self.assertNotIn(banned, code, banned)
+        self.assertIn('step("update-ref", "-d", "refs/heads/" + branch, v["head"])', code)   # 지우는 명령에 판정한 커밋이 들어간다
 
 
 if __name__ == "__main__":

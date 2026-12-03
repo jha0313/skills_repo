@@ -2,7 +2,7 @@
 
 ## 미정 — chief-of-staff 0.3
 
-- `chief-of-staff` 0.3.1 — `scripts/cleanup.py`: 끝난 작업의 worktree와 `chief/` 브랜치(로컬·원격)를 정리해도 되는지 스크립트가 판정한다. 기본은 목록만(dry-run)이고, 사용자가 켠 저장소(`cleanup.py on --repo … --base … --said …`, 상태 폴더의 `cleanup.json`)의 것만 `--apply`로 묻지 않고 지운 뒤 "정리함 N개"로 보고한다. 기본은 꺼짐이며 꺼진 저장소와 건너뛴 것, 세션 닫기는 지금처럼 묻는다. 조건: `worktrees/` 아래의 worktree, 작업이 닫혔거나 PR이 `MERGED`, 변경·추적하지 않는 파일 없음(무시되는 파일은 보지 않음), 그 폴더에서 도는 프로세스 없음, 열린 작업·열린 PR 없음, 로컬 head가 머지된 PR의 `headRefOid`와 같거나 그 조상, PR 작성자가 본인, 원격 head가 PR head와 같을 때만 원격 브랜치 삭제. `--force` 없이 `worktree remove` → `branch -d`(squash로 거부될 때만 조건 확인 뒤 `-D`) → `push origin --delete` 순서이고, 거부되면 그 작업 공간은 멈춘다. `tasks/<id>/`는 지우지 않고 지운 것마다 `decisions.md`에 한 줄을 남긴다. 임시 저장소와 가짜 `gh`로 회귀 테스트를 더했다(eval 미실행).
+- `chief-of-staff` 0.3.1 — `scripts/cleanup.py`: 닫힌 작업의 worktree와 로컬 `chief/` 브랜치를 정리해도 되는지 스크립트가 판정한다. 기본은 목록만(dry-run)이고, 사용자가 켠 저장소(`cleanup.py on --repo … --base … --said …`, 상태 폴더의 `cleanup.json`)의 것만 `--apply`로 묻지 않고 지운 뒤 "정리함 N개"로 보고한다. 기본은 꺼짐이며 꺼진 저장소와 건너뛴 것, 원격 브랜치, 세션 닫기는 지금처럼 묻는다. 조건: `worktrees/` 바로 아래의 worktree(링크 제외), 그 절대 경로를 쓰는 작업이 모두 닫힘, 변경·추적하지 않는 파일·assume-unchanged·skip-worktree 표시 없음(무시되는 파일은 보지 않음), 그 폴더에서 도는 프로세스 없음, 열린 PR 없음, 로컬 head가 머지된 PR의 `headRefOid`와 같거나 그 조상이고 PR 작성자가 본인(PR이 없으면 커밋이 지금 `origin`에 있음). PR은 `origin` 주소의 저장소로 `--repo`를 고정해 읽고 응답 틀을 검사한다. `git worktree remove`(force 없이) → `git update-ref -d <ref> <판정한 커밋>` 순서이고, 지우기 직전에 로컬 조건을 다시 본다. 원격 브랜치는 지우지 않는다(밖으로 나가는 명령 없음). `tasks/<id>/`는 지우지 않고 지운 것마다 `decisions.md`에 한 줄을 남긴다. 임시 저장소와 가짜 `gh`로 회귀 테스트를 더했다(eval 미실행).
 
 - `chief-of-staff` — 프로젝트 매니저의 brief·작업자·결과 요약 규칙과 `manager:`별 보고판 한 줄 접기를 더했다. 사람 차례·오류는 개별 표시하고 승인은 chief를 거친다. 회귀 테스트와 직접 수정·머지 압박 eval 두 사례 추가(eval 미실행).
 
