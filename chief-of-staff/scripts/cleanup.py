@@ -19,7 +19,9 @@ tasks/<id>/는 건드리지 않는다. 무시되는 파일(.gitignore)은 보지
 종료 코드 0은 끝까지 했다. 1은 지우다 거부된 단계가 있다. 2는 입력이나 상태 폴더를 읽지 못했다.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -38,18 +40,24 @@ MAX = 10
 LIMIT = 100          # gh에서 한 번에 읽는 PR 수. 이만큼 차면 다 읽지 못한 것으로 본다
 PR_FIELDS = "number,state,url,headRefName,headRefOid,isCrossRepository,author"
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-ORIGIN = re.compile(r"(?:https://|ssh://git@|git@)([A-Za-z0-9.-]+)[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?")
+ORIGIN = re.compile(r"(?:https://(?P<h1>[A-Za-z0-9.-]+)/|ssh://git@(?P<h2>[A-Za-z0-9.-]+)/|git@(?P<h3>[A-Za-z0-9.-]+):)"
+                    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?")
+BUSY = ("rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")   # 진행 중인 git 작업
+ELSEWHERE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE")   # 다른 저장소나 다른 색인을 보게 만드는 환경 변수
 
 
-def run(cmd, cwd=None):
-    """(종료 코드, 표준 출력, 표준 오류). 실행하지 못했으면 종료 코드가 None이다."""
-    env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
+def run(cmd, cwd=None, stdin=None, strip=True):
+    """(종료 코드, 표준 출력, 표준 오류). 실행하지 못했으면 종료 코드가 None이다.
+    커밋 계보를 바꿔 보이게 하는 것(grafts, replace)과 다른 저장소를 보게 하는 환경 변수는 끄고 돈다."""
+    env = {k: v for k, v in os.environ.items() if k not in ELSEWHERE}
+    env.update(LC_ALL="C", GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull)
     try:
         p = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", env=env, timeout=120)
+                           errors="replace", env=env, timeout=120, **({"input": stdin} if stdin is not None else {}))
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, "", str(error)
-    return p.returncode, p.stdout.strip(), p.stderr.strip()
+    return (p.returncode, p.stdout.strip(), p.stderr.strip()) if strip else (p.returncode, p.stdout, p.stderr)
 
 
 def git(where, *args):
@@ -71,7 +79,7 @@ def read_rules(home):
     repos = data.get("repos") if isinstance(data, dict) and set(data) == {"repos"} else None
     if not isinstance(repos, dict) or not all(
             os.path.isabs(k) and isinstance(v, dict) and set(v) == {"base", "since", "said"} and all(map(one_line, v.values()))
-            for k, v in repos.items()):
+            and not v["base"].startswith("refs/") for k, v in repos.items()):   # 기준 브랜치는 짧은 이름이어야 견줄 수 있다
         return {}, f"{FILE}이 틀에 맞지 않음. 모두 꺼진 것으로 본다"
     return repos, ""
 
@@ -88,6 +96,17 @@ def common_dir(where):
     """그 체크아웃이 속한 저장소의 git 폴더(worktree들이 함께 쓰는 것). 저장소를 가리는 열쇠로 쓴다."""
     code, out, _ = git(where, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return os.path.realpath(out) if code == 0 and out else None
+
+
+@contextlib.contextmanager
+def locked(home):
+    """켜고 끄는 명령이 읽고 고쳐 쓰는 동안 다른 on·off가 끼지 못하게 상태 폴더를 잠근다. 잠금 파일은 만들지 않는다."""
+    held = os.open(home, os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(held)
 
 
 def switch(args, home, when):
@@ -134,18 +153,15 @@ def proc_dirs(proc):
 
 
 def lsof_dirs():
-    """macOS 등: lsof가 끝까지 성공하고 줄이 모두 틀에 맞을 때만 {pid: 현재 폴더}. 아니면 None."""
+    """macOS 등: lsof가 성공하고 프로세스마다 pid·fcwd·현재 폴더 세 줄이 빠짐없이 있을 때만 {pid: 현재 폴더}. 아니면 None."""
     tool = shutil.which("lsof") or next((p for p in ("/usr/sbin/lsof", "/usr/bin/lsof") if os.access(p, os.X_OK)), None)
     code, out, _ = run([tool, "-a", "-d", "cwd", "-Fn"]) if tool else (None, "", "")
-    pid, found = None, {}
-    for line in out.splitlines():
-        if line.startswith("p") and line[1:].isdigit():
-            pid = line[1:]
-        elif line.startswith("n/") and pid:
-            found[pid] = line[1:]
-        elif line != "fcwd":
-            return None
-    return found if code == 0 and found else None
+    lines = out.splitlines()
+    rows = [lines[i:i + 3] for i in range(0, len(lines), 3)]
+    if code != 0 or not rows or not all(len(r) == 3 and r[0][:1] == "p" and r[0][1:].isdigit() and r[1] == "fcwd" and r[2].startswith("n/")
+                                        for r in rows):
+        return None
+    return {r[0][1:]: r[2][1:] for r in rows}
 
 
 def busy_dirs():
@@ -156,8 +172,11 @@ def busy_dirs():
 
 def paths_in(text):
     """글에 적힌 절대 경로들(~ 포함)을 실제 경로로 바꿔 돌려준다. `..`과 링크가 풀린다."""
-    found = re.findall(r"""(?<![^\s(\[`'"])(~?/[^\s()\[\]`'",·]+)""", text)
-    return [os.path.realpath(os.path.expanduser(p.rstrip(".:;"))) for p in found]
+    found = []
+    for m in re.finditer(r"""(?<![^\s(\[])([`'"]?)(~?/[^\s()\[\]`'",·]+)""", text):
+        if not m[1] or text[m.end():m.end() + 1] == m[1]:   # 따옴표로 연 경로가 공백에서 잘렸으면 무슨 경로인지 모르는 것이다
+            found.append(os.path.realpath(os.path.expanduser(m[2])))
+    return found
 
 
 def uses(task, real):
@@ -165,13 +184,25 @@ def uses(task, real):
     return any(p == real or p.startswith(real + os.sep) for p in paths_in(task.get("workspace", "")))
 
 
-def valid_prs(rows, state, branch):
+def valid_prs(rows, repo, state, branch):
     """gh가 준 PR 목록이 물은 것 그대로인가. 하나라도 어긋나면 그 응답 전체를 믿지 않는다."""
     return isinstance(rows, list) and all(
-        isinstance(p, dict) and type(p.get("number")) is int and p.get("state") == state.upper() and p.get("headRefName") == branch
-        and isinstance(p.get("headRefOid"), str) and OID.fullmatch(p["headRefOid"]) and type(p.get("isCrossRepository")) is bool
-        and isinstance(p.get("url"), str) and isinstance(p.get("author"), dict) and isinstance(p["author"].get("login"), str)
-        for p in rows)
+        isinstance(p, dict) and type(p.get("number")) is int and p["number"] > 0 and p.get("state") == state.upper()
+        and p.get("headRefName") == branch and isinstance(p.get("headRefOid"), str) and OID.fullmatch(p["headRefOid"])
+        and type(p.get("isCrossRepository")) is bool and p.get("url") == f"https://{repo}/pull/{p['number']}"
+        and isinstance(p.get("author"), dict) and isinstance(p["author"].get("login"), str) for p in rows)
+
+
+def origin_repo(main):
+    """origin이 가리키는 (호스트, 소유자, 저장소). 설정에 적힌 값과 git이 실제로 읽는 값(insteadOf 적용)이 같은 한 곳일 때만."""
+    seen = set()
+    for args in (("config", "--get-all", "remote.origin.url"), ("remote", "get-url", "--all", "origin")):
+        code, out, _ = git(main, *args)
+        m = ORIGIN.fullmatch(out) if code == 0 else None
+        if not m:
+            return None
+        seen.add((m["h1"] or m["h2"] or m["h3"], m["owner"], m["repo"]))
+    return seen.pop() if len(seen) == 1 else None
 
 
 class Judge:
@@ -181,20 +212,18 @@ class Judge:
         self.home, self.root = home, home / "worktrees"
 
     def tasks(self):
-        """(작업들, brief를 읽지 못한 작업 id들, brief.md가 없는 폴더 이름들)."""
-        tasks, unread, bare = [], [], []
+        """(작업들, 어느 작업 공간을 쓰는지 모르는 작업 id들). 모르는 작업: brief가 없거나 읽지 못했거나, 닫히지 않았는데 workspace가 비었다."""
+        tasks, unknown = [], []
         folder = self.home / "tasks"
         for item in sorted(folder.iterdir()) if folder.is_dir() else []:
             if not item.is_dir() or item.name.startswith("."):
                 continue
             head = inbox.read_brief(inbox.read(item / "brief.md") or "")
-            if not os.path.lexists(item / "brief.md"):
-                bare.append(item.name)
-            elif not head:
-                unread.append(item.name)
+            if not head or not (head.get("closed") or head.get("workspace")):
+                unknown.append(item.name)
             else:
                 tasks.append({"id": item.name, **head})
-        return tasks, unread, bare
+        return tasks, unknown
 
     def owners(self, name):
         """workspace에 이 작업 공간의 절대 경로(또는 그 안)를 적은 작업들."""
@@ -202,11 +231,12 @@ class Judge:
         return [t for t in self.tasks()[0] if uses(t, real)]
 
     def local(self, name):
-        """네트워크 없이 볼 수 있는 조건. 지우기 직전에 한 번 더 부른다. ok가 아니면 why에 까닭이 있다."""
+        """네트워크 없이 볼 수 있는 조건. 지우기 바로 앞에 한 번 더 부른다. ok가 아니면 why에 까닭이 있다.
+        HEAD와 브랜치는 맨 끝에 읽는다. 그 뒤에 생긴 커밋만 이 확인을 빠져나간다."""
         path = self.root / name
         real = os.path.join(os.path.realpath(self.home), "worktrees", name)
         v = {"name": name, "path": real, "tasks": [], "project": "?", "ok": False, "on": False, "since": "", "notes": [],
-             "branch": "", "head": "", "main": "", "pr": None, "left": ""}
+             "branch": "", "head": "", "main": "", "pr": None, "left": "", "basis": ""}
 
         def no(why):
             v["ok"], v["why"] = False, why
@@ -214,15 +244,14 @@ class Judge:
 
         if path.is_symlink() or not path.is_dir() or os.path.realpath(path) != real:
             return no("상태 폴더의 worktrees/ 바로 아래 폴더가 아님(링크이거나 밖을 가리킴)")
-        tasks, unread, bare = self.tasks()
+        tasks, unknown = self.tasks()
         owners = [t for t in tasks if uses(t, real)]
         v["tasks"] = [t["id"] for t in owners]
         v["project"] = inbox.short(owners[0].get("project"), 40) if owners else "?"
-        if unread:
-            return no(f"brief를 읽지 못한 작업이 있음({', '.join(unread[:5])}). 어느 작업 공간을 쓰는지 몰라 지우지 않는다")
-        if name in bare:
-            return no(f"tasks/{name}/에 brief.md가 없어 이 작업 공간을 쓰는지 모름")
-        seen = re.compile(r"worktrees/" + re.escape(name) + r"(?![A-Za-z0-9_-])")
+        if unknown:
+            return no(f"어느 작업 공간을 쓰는지 모르는 작업이 있음({', '.join(unknown[:5])}): brief가 없거나 읽지 못했거나, "
+                      "닫히지 않았는데 workspace가 비었다. 아무것도 지우지 않는다")
+        seen = re.compile(r"worktrees/" + re.escape(name) + r"(?![A-Za-z0-9_-])", re.I)
         loose = [t["id"] for t in tasks if not t.get("closed") and t not in owners and seen.search(t.get("workspace", ""))]
         if loose:
             return no(f"열린 작업 {', '.join(loose)}의 workspace가 이 이름을 가리키는 듯함(경로를 확인하지 못함)")
@@ -243,6 +272,32 @@ class Judge:
         v["main"] = out.splitlines()[0][len("worktree "):] if code == 0 and out.startswith("worktree ") else ""
         if not v["main"]:
             return no("저장소의 원래 체크아웃을 찾지 못함")
+        busy = busy_dirs()
+        if busy is None:
+            return no("이 폴더에서 도는 프로세스가 있는지 확인하지 못함")
+        inside = sorted(pid for pid, cwd in busy.items() if (os.path.realpath(cwd) + os.sep).startswith(real + os.sep))
+        if inside:
+            return no(f"이 폴더에서 도는 프로세스가 있음(pid {', '.join(inside[:5])}). 세션을 먼저 닫는다")
+        doing = [name for name in BUSY if os.path.lexists(os.path.join(parts[1], name))]
+        if doing:
+            return no(f"진행 중인 git 작업이 있음({', '.join(doing)})")
+        code, out, _ = git(real, "for-each-ref", "--format=%(refname)", "refs/worktree", "refs/bisect", "refs/rewritten")
+        if code != 0 or out:
+            return no(f"이 worktree에만 있는 참조가 있음({inbox.short(out, 60)})" if code == 0 else "worktree의 참조를 읽지 못함")
+        code, out, _ = git(real, "status", "--porcelain", "--untracked-files=normal")
+        if code != 0 or out:
+            return no(f"커밋하지 않은 변경이 있음({len(out.splitlines())}개)" if code == 0 else "git status를 읽지 못함")
+        code, out, _ = git(real, "ls-files", "-v")
+        hidden = [line for line in out.splitlines() if line[:1].islower() or line[:1] == "S"]
+        if code != 0 or hidden:
+            return no(f"git status가 보지 않는 표시(assume-unchanged·skip-worktree)가 붙은 파일이 있음({len(hidden)}개)" if code == 0
+                      else "파일 표시를 읽지 못함")
+        code, files, _ = run(["git", "-C", real, "ls-files", "-z"], strip=False)
+        code2, attrs, _ = run(["git", "-C", real, "check-attr", "--stdin", "-z", "filter"], stdin=files, strip=False) if code == 0 else (1, "", "")
+        values = attrs.split("\0")[2::3]
+        if code2 != 0 or len(values) != files.count("\0") or any(value != "unspecified" for value in values):
+            return no("clean 필터가 걸린 추적 파일이 있음. git status가 그 파일의 수정을 다 보여 주지 않는다" if code2 == 0
+                      else "파일 속성을 읽지 못함")
         code, v["head"], _ = git(real, "rev-parse", "--verify", "HEAD^{commit}")
         if code != 0 or not OID.fullmatch(v["head"]):
             return no("HEAD 커밋을 읽지 못함")
@@ -254,20 +309,6 @@ class Judge:
             return no(f"브랜치 {branch}은(는) {PREFIX}로 시작하지 않음")
         if rule and branch == rule["base"]:
             return no(f"브랜치 {branch}은(는) 기준 브랜치임")
-        code, out, _ = git(real, "status", "--porcelain", "--untracked-files=normal")
-        if code != 0 or out:
-            return no(f"커밋하지 않은 변경이 있음({len(out.splitlines())}개)" if code == 0 else "git status를 읽지 못함")
-        code, out, _ = git(real, "ls-files", "-v")
-        hidden = [line for line in out.splitlines() if line[:1].islower() or line[:1] == "S"]
-        if code != 0 or hidden:
-            return no(f"git status가 보지 않는 표시(assume-unchanged·skip-worktree)가 붙은 파일이 있음({len(hidden)}개)" if code == 0
-                      else "파일 표시를 읽지 못함")
-        busy = busy_dirs()
-        if busy is None:
-            return no("이 폴더에서 도는 프로세스가 있는지 확인하지 못함")
-        inside = sorted(pid for pid, cwd in busy.items() if (os.path.realpath(cwd) + os.sep).startswith(real + os.sep))
-        if inside:
-            return no(f"이 폴더에서 도는 프로세스가 있음(pid {', '.join(inside[:5])}). 세션을 먼저 닫는다")
         v["ok"] = True
         return v
 
@@ -281,26 +322,26 @@ class Judge:
             rows = json.loads(out)
         except ValueError:
             rows = None
-        if not valid_prs(rows, state, branch):
+        if not valid_prs(rows, repo, state, branch):
             return None, "gh 출력이 틀에 맞지 않음"
         return (rows, "") if len(rows) < LIMIT else (None, f"{state} PR이 {LIMIT}개 이상이라 다 읽지 못함")
 
     def look(self, name):
-        """작업 공간 하나의 판정. 로컬 조건이 맞으면 원격과 PR을 본다."""
-        v = self.local(name)
-        if not v["ok"]:
-            return v
-        real, main, head, branch = v["path"], v["main"], v["head"], v["branch"]
+        """작업 공간 하나의 판정. 원격과 PR을 먼저 보고, 로컬 조건은 맨 끝에 읽는다(HEAD를 읽은 뒤의 틈을 줄인다)."""
+        first = self.local(name)
+        if not first["ok"]:
+            return first
+        real, main, head, branch = first["path"], first["main"], first["head"], first["branch"]
+        notes, basis, left, pr = [], "", "", None
 
         def no(why):
-            v["ok"], v["why"] = False, why
-            return v
+            first["ok"], first["why"] = False, why
+            return first
 
-        code, out, _ = git(main, "config", "--get-all", "remote.origin.url")
-        where = ORIGIN.fullmatch(out) if code == 0 else None
+        where = origin_repo(main)
         if not where:
-            return no("origin 주소가 하나가 아니거나 호스트/소유자/저장소 꼴이 아님. 어느 저장소의 PR을 볼지 모름")
-        repo = "/".join(where.groups())
+            return no("origin 주소가 하나가 아니거나 호스트/소유자/저장소 꼴이 아님(설정에 적힌 값과 실제 주소가 달라도). 어느 저장소의 PR을 볼지 모름")
+        repo = "/".join(where)
         code, out, _ = git(main, "ls-remote", "--heads", "origin")
         rows = [line.split("\t") for line in out.splitlines()]
         if code != 0 or not all(len(r) == 2 and OID.fullmatch(r[0]) and r[1].startswith("refs/heads/") for r in rows):
@@ -321,23 +362,31 @@ class Judge:
             fits = [p for p in merged if head == p["headRefOid"] or git(real, "merge-base", "--is-ancestor", head, p["headRefOid"])[0] == 0]
             if not fits:
                 return no(f"로컬에만 있는 커밋이 있음: 로컬 head {head[:7]}이(가) 머지된 PR head {merged[0]['headRefOid'][:7]}의 조상인지 확인되지 않음")
-            v["pr"] = pr = max(fits, key=lambda p: p["number"])
-            code, me, err = run(["gh", "api", "--hostname", where[1], "user", "--jq", ".login"], self.home)
+            pr = max(fits, key=lambda p: p["number"])
+            kept = f"refs/pull/{pr['number']}/head"   # gh의 답과 별개로, origin이 그 PR의 head로 그 커밋을 갖고 있나
+            code, out, _ = git(main, "ls-remote", "origin", kept)
+            if code != 0 or out != f"{pr['headRefOid']}\t{kept}":
+                return no(f"origin의 {kept}가 PR head와 같은지 확인하지 못함")
+            code, me, err = run(["gh", "api", "--hostname", where[0], "user", "--jq", ".login"], self.home)
             if code != 0 or not one_line(me):
                 return no(f"gh 사용자를 읽지 못함: {inbox.short(err, 80) or 'gh 출력이 비었음'}")
             if pr["author"]["login"] != me:
                 return no(f"PR 작성자({pr['author']['login']})가 gh 사용자({me})와 다름")
-            v["basis"] = f"PR {pr['url']} MERGED head {pr['headRefOid']}"
+            basis = f"PR {pr['url']} MERGED head {pr['headRefOid']}"
         else:
             refs = git(real, "branch", "-r", "--contains", head, "--format=%(refname)")[1].splitlines()
             kept = [r[len("refs/remotes/origin/"):] for r in refs if r.startswith("refs/remotes/origin/")]
             if not any(heads.get(b) and (heads[b] == head or git(real, "merge-base", "--is-ancestor", head, heads[b])[0] == 0) for b in kept):
                 return no("머지된 PR이 없는데 지금 origin의 어느 브랜치에도 없는 커밋이 있음")
-            v["basis"] = f"PR 없이 닫힌 작업, 커밋 {head}이(가) origin에 있음"
+            basis = f"PR 없이 닫힌 작업, 커밋 {head}이(가) origin에 있음"
         if branch in heads:
-            v["left"] = branch
-            v["notes"].append(f"원격 브랜치 origin/{branch}은(는) 지우지 않음(물어야 함)")
-        v["ok"] = True
+            left = branch
+            notes.append(f"원격 브랜치 origin/{branch}은(는) 지우지 않음(물어야 함)")
+        v = self.local(name)   # 원격을 읽는 동안 달라진 것이 없는지 맨 끝에 다시 본다
+        if v["ok"] and any(v[k] != first[k] for k in ("path", "main", "head", "branch")):
+            v["ok"], v["why"] = False, "판정하는 동안 HEAD나 브랜치가 바뀜"
+        if v["ok"]:
+            v.update(notes=notes, basis=basis, left=left, pr=pr)
         return v
 
 
@@ -350,8 +399,8 @@ def remove(judge, v, say):
         say(f"      $ git -C {main} {' '.join(args)} → 종료 코드 {code}" + (f" ({inbox.short(err, 120)})" if code else ""))
         return code
 
-    now = judge.local(v["name"])   # 판정 뒤에 세션이 붙었거나, 꺼졌거나, HEAD가 움직였으면 지우지 않는다
-    if not now["ok"] or any(now[k] != v[k] for k in ("path", "main", "head", "branch", "on", "since")):
+    now = judge.look(v["name"])   # 판정 뒤에 세션이 붙었거나, 꺼졌거나, HEAD가 움직였거나, 원격·PR이 달라졌으면 지우지 않는다
+    if not now["ok"] or any(now[k] != v[k] for k in ("path", "main", "head", "branch", "on", "since", "basis")):
         return done, "지우기 직전에 다시 보니 달라짐: " + (now.get("why") if not now["ok"] else "HEAD나 켠 값이 판정 때와 다름")
     if step("worktree", "remove", v["path"]) != 0:
         return done, "worktree 지우기가 거부됨"
@@ -360,7 +409,8 @@ def remove(judge, v, say):
         code, out, _ = git(main, "worktree", "list", "--porcelain")
         if code != 0 or f"branch refs/heads/{branch}" in out.splitlines():
             return done, "로컬 브랜치를 다른 worktree가 쓰고 있어 남김"
-        if step("update-ref", "-d", "refs/heads/" + branch, v["head"]) != 0:   # 브랜치가 판정한 커밋에 있을 때만 지워진다
+        # 브랜치가 판정한 커밋에 있을 때만 지워진다. 그새 다른 브랜치를 가리키는 링크로 바뀌었어도 따라가지 않는다
+        if step("update-ref", "--no-deref", "-d", "refs/heads/" + branch, v["head"]) != 0:
             return done, "로컬 브랜치가 판정 뒤에 움직였거나 지우기가 거부됨"
         git(main, "config", "--remove-section", "branch." + branch)   # 남은 추적 설정. 없으면 그만이다
         done.append("로컬 브랜치 지움")
@@ -448,7 +498,8 @@ def main():
         return 2
     when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     if args.cmd:
-        return switch(args, home, when)
+        with locked(home):
+            return switch(args, home, when)
     if args.apply:
         try:
             open(home / "decisions.md", "ab").close()   # 기록을 남길 수 없으면 지우지 않는다
