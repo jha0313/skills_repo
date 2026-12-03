@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.jaeha.mem-guard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/nice</string>
+        <string>-n</string>
+        <string>15</string>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>/absolute/path/to/chief-of-staff/scripts/mem_guard.py</string>
+        <string>measure</string>
+        <string>--notify</string>
+        <string>--log</string>
+        <string>~/Library/Logs/mem-guard.jsonl</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
