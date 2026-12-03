@@ -507,6 +507,359 @@ class Focus(Base):
         self.assertIn("우선순위: acme-web > demo-api", self.board())
 
 
+import request_log  # noqa: E402
+
+
+def said(text, uuid, at="2026-01-10T03:00:00.000Z", **more):
+    """사람이 친 메시지 한 줄. 시험용으로 만든 기록이고 실제 세션의 글은 없다."""
+    return {"type": "user", "uuid": uuid, "timestamp": at, "isSidechain": False, "origin": {"kind": "human"},
+            "promptSource": "typed", "turnOrigin": "human", "message": {"role": "user", "content": text}, **more}
+
+
+class Requests(Base):
+    NOW = "2026-01-18T09:00:00+00:00"
+
+    def cli(self, *args, now=None):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/request_log.py"), *args, "--home", str(self.home), "--now", now or self.NOW],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def transcript(self, rows, name="session-a.jsonl"):
+        path = self.home / "fake-sessions" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join((row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)) + "\n" for row in rows), "utf-8")
+        return str(path)
+
+    def ingest(self, rows, name="session-a.jsonl", now=None):
+        proc = self.cli("ingest", "--transcript", self.transcript(rows, name), now=now)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stdout)
+        return proc.stdout
+
+    def stored(self):
+        return json.loads((self.home / "requests.json").read_text("utf-8"))["requests"]
+
+    def one(self, text):
+        return next(r for r in self.stored() if r["text"] == text)
+
+    def projects(self, *names):
+        rows = "".join(f"| {name} | /opt/{name} | main | | | |\n" for name in names)
+        (self.home / "projects.md").write_text("# 프로젝트\n\n| 이름 | 경로 | 기준 브랜치 | setup | 확인 명령 | 밖으로 나가는 명령 |\n|---|---|---|---|---|---|\n" + rows, "utf-8")
+
+    def test_only_messages_typed_by_a_person_are_kept(self):
+        rows = [
+            said("로그인 버그 고쳐서 PR까지", "u1"),
+            said([{"type": "text", "text": "이 화면"}, {"type": "image", "source": {}}, {"type": "text", "text": "왜 깨져?"}], "u2"),
+            said("나중에 붙여 넣은 말", "u3", promptSource="queued"),
+            {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-10T03:05:00.000Z",
+             "attachment": {"type": "queued_command", "prompt": "일하는 중에 보낸 말", "origin": {"kind": "human"}, "commandMode": "prompt"}},
+            said("<command-message>into</command-message>\n<command-name>/into</command-name>\n<command-args>이 PR 설명해줘</command-args>", "u4"),
+            said("옛 판 기록의 말", "u5", origin=None, promptSource=None, turnOrigin=None),
+            # 아래는 모두 사람이 친 것이 아니다
+            said("<task-notification>끝남</task-notification>", "n1", origin={"kind": "task-notification"}, promptSource="system", turnOrigin="task_notification"),
+            said("[자동 점검] 상태를 알려 줘", "n2", origin=None, promptSource="system", turnOrigin="scheduled", isMeta=True),
+            said([{"type": "tool_result", "tool_use_id": "x", "content": "출력"}], "n3", toolUseResult={"stdout": "출력"}),
+            said("앞 대화의 요약", "n4", isCompactSummary=True, isVisibleInTranscriptOnly=True),
+            said("하위 작업자에게 간 말", "n5", isSidechain=True),
+            said("<local-command-stdout>ok</local-command-stdout>", "n6", origin=None, promptSource=None, turnOrigin=None, rowSource="local"),
+            said("<system-reminder>알림</system-reminder>", "n7", origin=None, promptSource=None, turnOrigin=None),
+            said("<command-message>clear</command-message>\n<command-name>/clear</command-name>", "n8"),
+            said("다른 세션이 보낸 말", "n9", origin={"kind": "peer", "name": "worker"}),
+            {"type": "attachment", "uuid": "a2", "timestamp": "2026-01-10T03:06:00.000Z",
+             "attachment": {"type": "queued_command", "prompt": "<task-notification>끝남</task-notification>", "origin": {"kind": "task-notification"}}},
+            {"type": "attachment", "uuid": "a3", "attachment": {"type": "queued_command", "prompt": "출처를 모르는 대기 메시지"}},
+            {"type": "assistant", "uuid": "s1", "message": {"role": "assistant", "content": [{"type": "text", "text": "\"user\" 답"}]}},
+            '{"type": "user", 깨진 줄',
+        ]
+        out = self.ingest(rows)
+        self.assertEqual(sorted(r["text"] for r in self.stored()),
+                         sorted(["로그인 버그 고쳐서 PR까지", "이 화면\n왜 깨져?", "나중에 붙여 넣은 말", "일하는 중에 보낸 말", "/into 이 PR 설명해줘", "옛 판 기록의 말"]))
+        self.assertIn("사람 메시지 6개 · 새 요청 6개", out)
+        self.assertIn("못 읽은 줄 1개", out)
+        first = self.one("로그인 버그 고쳐서 PR까지")
+        self.assertEqual((first["first"], first["last"], first["seen"], first["status"], first["task"], first["project"], first["sources"]),
+                         ("2026-01-10T03:00:00Z", "2026-01-10T03:00:00Z", 1, "open", "", "미분류", ["기록 session-a.jsonl"]))
+        self.assertRegex(first["id"], r"^r-[0-9a-f]{10}$")
+
+    def test_configured_prefixes_drop_scheduled_prompts_that_carry_no_marks(self):
+        rows = [said("[자동 점검] 상태를 알려 줘", "u1", origin=None, promptSource=None, turnOrigin=None), said("  [자동 점검] 다시", "u2"), said("자동 점검 좀 줄여 줘", "u3")]
+        self.ingest(rows)
+        self.assertEqual(len(self.stored()), 3)   # 기본 목록은 비어 있다
+        (self.home / "requests.json").unlink()
+        (self.home / "requests-config.json").write_text(json.dumps({"skip_prefixes": ["[자동 점검]"]}), "utf-8")
+        out = self.ingest(rows)
+        self.assertEqual([r["text"] for r in self.stored()], ["자동 점검 좀 줄여 줘"])
+        self.assertIn("설정으로 거른 것 2개", out)
+
+    def test_same_text_is_one_request_and_a_second_ingest_changes_nothing(self):
+        rows = [said("오늘 뭐 봐야 해?", "u1", "2026-01-10T03:00:00.000Z"), said("오늘   뭐 봐야 해?\n", "u2", "2026-01-12T05:00:00.000Z"),
+                said("다른 요청", "u3", "2026-01-11T00:00:00.000Z")]
+        out = self.ingest(rows)
+        self.assertIn("새 요청 2개 · 같은 글 다시 1개", out)
+        same = self.one("오늘 뭐 봐야 해?")
+        self.assertEqual((same["seen"], same["first"], same["last"]), (2, "2026-01-10T03:00:00Z", "2026-01-12T05:00:00Z"))
+        before = [(self.home / name).read_bytes() for name in ("requests.json", "requests.md")]
+        out = self.ingest(rows)
+        self.assertIn("새 요청 0개 · 같은 글 다시 0개 · 이미 센 것 3개", out)
+        self.assertEqual([(self.home / name).read_bytes() for name in ("requests.json", "requests.md")], before)
+        self.ingest(rows, name="session-copy.jsonl")   # 이어 받은 세션에 같은 줄이 복사돼 있어도 다시 세지 않는다
+        self.assertEqual(self.one("오늘 뭐 봐야 해?")["seen"], 2)
+        self.ingest([said("오늘 뭐 봐야 해?", "u9", "2026-01-13T00:00:00.000Z")], name="session-b.jsonl")
+        again = self.one("오늘 뭐 봐야 해?")
+        self.assertEqual((again["seen"], again["sources"]), (3, ["기록 session-a.jsonl", "기록 session-b.jsonl"]))
+        whole = self.cli("ingest", "--transcript", str(self.home / "fake-sessions"))   # 폴더를 주면 그 안의 jsonl을 모두 읽는다
+        self.assertIn("기록 3개", whole.stdout)
+
+    def test_project_comes_from_names_and_task_ids_or_stays_unsorted(self):
+        self.projects("acme-web", "demo-api")
+        self.task("pay-fix", project="acme-web")
+        self.task("mystery", project="")
+        self.ingest([said("acme-web에서 로그인이 안 돼", "u1"), said("pay-fix 어떻게 됐어?", "u2"), said("ACME-WEB 배포는?", "u3"),
+                     said("acme-web이랑 demo-api 중에 뭐가 먼저야", "u4"), said("acme-webby는 다른 말", "u5"), said("그냥 물어봄", "u6"),
+                     said("mystery 작업은?", "u7")])
+        projects = {r["text"]: r["project"] for r in self.stored()}
+        self.assertEqual(projects, {"acme-web에서 로그인이 안 돼": "acme-web", "pay-fix 어떻게 됐어?": "acme-web", "ACME-WEB 배포는?": "acme-web",
+                                    "acme-web이랑 demo-api 중에 뭐가 먼저야": "미분류", "acme-webby는 다른 말": "미분류", "그냥 물어봄": "미분류",
+                                    "mystery 작업은?": "미분류"})
+        self.assertEqual({r["task"] for r in self.stored()}, {""})   # 작업은 글자 맞춤으로 잇지 않는다
+
+    def test_decision_file_answers_are_read_from_the_original_text_fields(self):
+        self.projects("acme-web")
+        self.task("pay-fix", project="acme-web")
+        decisions = self.home / "decisions.md"
+        decisions.write_text(
+            '# 사용자 결정\n\n<!-- 예\n  - 2026-01-01 10:00 x/y 결정 | 물음: 예시 | 원문: "주석 안의 예시" -->\n'
+            '- 2026-01-10 14:32 acme-web/pay-fix 승인(merge) | 물음: PR #12를 main에 머지 | 원문: "응 머지해" | 사용: 14:35 머지\n'
+            '- 2026-01-11 09:00 acme-web/gone-task 결정 | 물음: A | B | 원문: "B로 가자. "빠른 쪽"이 좋아"\n'
+            '  - 답: 원문: 따옴표 없이 적은 답 | 사용: 아직\n'
+            '- 2026-01-12 10:00 메모만 있고 원문 칸이 없는 줄\n', "utf-8")
+        out = self.cli("ingest", "--decisions", str(decisions))
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertIn("결정 기록의 원문 3개 · 새 요청 3개", out.stdout)
+        self.assertEqual(sorted(r["text"] for r in self.stored()), sorted(["응 머지해", 'B로 가자. "빠른 쪽"이 좋아', "따옴표 없이 적은 답"]))
+        merged = self.one("응 머지해")
+        self.assertEqual((merged["project"], merged["task"], merged["sources"]), ("acme-web", "pay-fix", ["결정 기록"]))
+        self.assertEqual(merged["first"], request_log.stamp(dt.datetime(2026, 1, 10, 14, 32).astimezone()))
+        other = self.one("따옴표 없이 적은 답")   # 날짜 없는 줄은 바로 위 날짜 줄의 때와 프로젝트를 물려받는다
+        self.assertEqual((other["project"], other["task"], other["first"]),
+                         ("acme-web", "", request_log.stamp(dt.datetime(2026, 1, 11, 9, 0).astimezone())))
+        before = (self.home / "requests.json").read_bytes()
+        self.assertIn("새 요청 0개 · 같은 글 다시 0개 · 이미 센 것 3개", self.cli("ingest", "--decisions", str(decisions)).stdout)
+        self.assertEqual((self.home / "requests.json").read_bytes(), before)
+
+    def test_set_is_the_one_way_to_edit_by_hand(self):
+        self.task("pay-fix", project="acme-web")
+        self.ingest([said("로그인 고쳐 줘", "u1")])
+        rid = self.stored()[0]["id"]
+        proc = self.cli("set", rid, "--task", "pay-fix", "--note", "브리프에   옮김\n둘째 줄")
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        row = self.stored()[0]
+        self.assertEqual((row["task"], row["project"], row["note"], row["status"]), ("pay-fix", "acme-web", "브리프에 옮김 둘째 줄", "open"))
+        self.cli("set", rid, "--status", "done", "--project", "demo-api")
+        row = self.stored()[0]
+        self.assertEqual((row["status"], row["done_at"], row["project"], row["task"]), ("done", "2026-01-18T09:00:00Z", "demo-api", "pay-fix"))
+        self.cli("set", rid, "--status", "open", "--task", "")
+        row = self.stored()[0]
+        self.assertEqual((row["status"], row["done_at"], row["task"]), ("open", "", ""))
+        before = (self.home / "requests.json").read_bytes()
+        for bad in ([rid], ["r-0000000000", "--status", "done"], [rid, "--task", "ghost"], [rid, "--task", "../x"], [rid, "--status", "closed"],
+                    [rid, "--project", ""], [rid[:6], "--status", "done"]):
+            self.assertEqual(self.cli("set", *bad).returncode, 2, bad)
+        self.assertEqual((self.home / "requests.json").read_bytes(), before)
+
+    def test_closed_brief_turns_linked_requests_done(self):
+        self.task("pay-fix", project="acme-web")
+        self.task("slow-api", project="demo-api")
+        self.ingest([said("로그인 고쳐 줘", "u1"), said("왜 느린지 봐 줘", "u2"), said("잇지 않은 요청", "u3")])
+        ids = {r["text"]: r["id"] for r in self.stored()}
+        self.cli("set", ids["로그인 고쳐 줘"], "--task", "pay-fix")
+        self.cli("set", ids["왜 느린지 봐 줘"], "--task", "slow-api")
+        brief = self.home / "tasks/pay-fix/brief.md"
+        brief.write_text(brief.read_text("utf-8").replace("started:", "closed: 2026-01-17 머지됨\nstarted:"), "utf-8")
+        out = self.cli("sync")
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertIn("끝남으로 바꾼 것 1개", out.stdout)
+        states = {r["text"]: (r["status"], r["done_at"]) for r in self.stored()}
+        self.assertEqual(states, {"로그인 고쳐 줘": ("done", "2026-01-18T09:00:00Z"), "왜 느린지 봐 줘": ("open", ""), "잇지 않은 요청": ("open", "")})
+        self.assertIn("끝남으로 바꾼 것 0개", self.cli("sync", now="2026-01-19T09:00:00+00:00").stdout)
+        self.assertEqual(self.one("로그인 고쳐 줘")["done_at"], "2026-01-18T09:00:00Z")   # 끝난 때는 처음 바뀐 때 그대로다
+
+    def test_done_requests_move_to_the_archive_after_three_days(self):
+        rows = [said("끝낼 요청", "u1"), said("남을 요청", "u2")]
+        self.ingest(rows)
+        rid = self.one("끝낼 요청")["id"]
+        self.cli("set", rid, "--status", "done")                      # 2026-01-18 09:00에 끝남
+        early = self.cli("sync", now="2026-01-21T08:59:59+00:00")
+        self.assertIn("보관으로 옮긴 것 0개", early.stdout)
+        self.assertEqual(len(self.stored()), 2)
+        self.assertFalse((self.home / "requests-archive.jsonl").exists())
+        late = self.cli("sync", now="2026-01-21T09:00:00+00:00")
+        self.assertIn("보관으로 옮긴 것 1개", late.stdout)
+        self.assertEqual([r["text"] for r in self.stored()], ["남을 요청"])
+        self.assertNotIn("끝낼 요청", (self.home / "requests.md").read_text("utf-8"))
+        kept = [json.loads(line) for line in (self.home / "requests-archive.jsonl").read_text("utf-8").splitlines()]
+        self.assertEqual([(r["id"], r["text"], r["status"], r["archived"]) for r in kept], [(rid, "끝낼 요청", "done", "2026-01-21T09:00:00Z")])
+        self.assertEqual(os.stat(self.home / "requests-archive.jsonl").st_mode & 0o777, 0o600)
+        self.assertIn("새 요청 0개 · 같은 글 다시 0개 · 이미 센 것 2개", self.ingest(rows, now="2026-01-22T00:00:00+00:00"))   # 보관한 것이 되살아나지 않는다
+        self.assertEqual([r["text"] for r in self.stored()], ["남을 요청"])
+        self.ingest([said("끝낼 요청", "u7", "2026-01-22T01:00:00.000Z")], name="session-b.jsonl", now="2026-01-22T02:00:00+00:00")
+        back = self.one("끝낼 요청")   # 보관한 뒤 같은 글이 새로 오면 새 요청이다
+        self.assertEqual((back["status"], back["seen"], back["first"]), ("open", 1, "2026-01-22T01:00:00Z"))
+        (self.home / "requests-config.json").write_text('{"keep_days": 0.5}', "utf-8")
+        self.cli("set", back["id"], "--status", "done", now="2026-01-22T03:00:00+00:00")
+        self.assertIn("보관으로 옮긴 것 1개", self.cli("sync", now="2026-01-22T15:00:00+00:00").stdout)
+        self.assertEqual(len((self.home / "requests-archive.jsonl").read_text("utf-8").splitlines()), 2)   # 덧붙이기만 한다
+
+    def test_the_same_text_sent_again_after_done_opens_it_again(self):
+        self.task("pay-fix", project="acme-web")
+        self.ingest([said("상태 어때?", "u1", "2026-01-10T00:00:00.000Z")])
+        rid = self.stored()[0]["id"]
+        self.cli("set", rid, "--task", "pay-fix", "--status", "done", now="2026-01-11T00:00:00+00:00")
+        self.ingest([said("상태 어때?", "u2", "2026-01-10T12:00:00.000Z")], name="session-b.jsonl")   # 끝나기 전에 보낸 것이 늦게 읽혔다
+        self.assertEqual((self.stored()[0]["status"], self.stored()[0]["seen"]), ("done", 2))
+        self.ingest([said("상태 어때?", "u3", "2026-01-12T00:00:00.000Z")], name="session-c.jsonl")
+        row = self.stored()[0]
+        self.assertEqual((row["status"], row["done_at"], row["task"], row["seen"], row["note"]), ("open", "", "", 3, "다시 옴. 앞의 작업 pay-fix"))
+
+    def test_view_file_is_rebuilt_by_project_open_first_oldest_first(self):
+        self.projects("acme-web", "demo-api")
+        self.task("pay-fix", project="acme-web")
+        self.ingest([said("acme-web 둘째 요청", "u2", "2026-01-11T00:00:00.000Z"), said("acme-web 첫 요청", "u1", "2026-01-10T00:00:00.000Z"),
+                     said("acme-web 끝난 요청", "u0", "2026-01-09T00:00:00.000Z"), said("demo-api 요청 " + "가" * 400, "u3", "2026-01-10T00:00:00.000Z"),
+                     said("어디 것인지 모를\n요청", "u4", "2026-01-08T00:00:00.000Z"), said("acme-web 첫 요청", "u5", "2026-01-12T00:00:00.000Z")])
+        ids = {r["text"]: r["id"] for r in self.stored()}
+        self.cli("set", ids["acme-web 끝난 요청"], "--status", "done", "--task", "pay-fix", "--note", "머지됨")
+        view = self.home / "requests.md"
+        view.write_text(view.read_text("utf-8") + "\n손으로 덧붙인 줄\n", "utf-8")
+        self.cli("sync")
+        text = view.read_text("utf-8")
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "> 이 파일은 request_log.py가 매번 다시 만든다. 손으로 고친 것은 덮어쓴다. 바꾸려면 `request_log.py set <id>`를 쓴다.")
+        self.assertNotIn("손으로 덧붙인 줄", text)
+        self.assertIn("열린 것 4 · 끝난 것 1 · 작업에 잇지 않은 열린 것 4", text)
+        self.assertEqual([line for line in lines if line.startswith("## ")],
+                         ["## acme-web (열린 것 2 · 끝난 것 1)", "## demo-api (열린 것 1 · 끝난 것 0)", "## 미분류 (열린 것 1 · 끝난 것 0)"])
+        local = request_log.local
+        acme = [line for line in text.split("## acme-web")[1].split("## demo-api")[0].splitlines() if line.startswith("- ")]
+        self.assertEqual(acme, [
+            f"- [ ] `{ids['acme-web 첫 요청']}` {local('2026-01-10T00:00:00Z')} · 2번(마지막 {local('2026-01-12T00:00:00Z')}) · 작업 없음 · acme-web 첫 요청",
+            f"- [ ] `{ids['acme-web 둘째 요청']}` {local('2026-01-11T00:00:00Z')} · 작업 없음 · acme-web 둘째 요청",
+            f"- [x] `{ids['acme-web 끝난 요청']}` {local('2026-01-09T00:00:00Z')} · 작업 pay-fix · 끝남 {local('2026-01-18T09:00:00Z')} · 메모: 머지됨 · acme-web 끝난 요청"])
+        long_line = next(line for line in lines if "demo-api 요청" in line)
+        self.assertTrue(long_line.endswith("…") and len(long_line) < 320, long_line)
+        self.assertIn("· 어디 것인지 모를 요청", text)   # 한 요청은 한 줄이다
+        for name in ("requests.json", "requests.md"):
+            self.assertEqual(os.stat(self.home / name).st_mode & 0o777, 0o600, name)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir() if p.name.startswith("requests")), ["requests.json", "requests.md"])
+
+    def test_broken_files_stop_every_command_and_are_left_alone(self):
+        self.ingest([said("남아 있어야 하는 요청", "u1")])
+        rid = self.stored()[0]["id"]
+        good = (self.home / "requests.json").read_text("utf-8")
+        row = self.stored()[0]
+        commands = (["ingest", "--transcript", self.transcript([said("새 요청", "u2")])], ["set", rid, "--status", "done"], ["sync"], ["check"])
+        for broken in ("", "{", "[]", '{"requests": {}}', '{"requests": [1]}', json.dumps({"requests": [{**row, "status": "closed"}]}),
+                       json.dumps({"requests": [{**row, "seen": "1"}]}), json.dumps({"requests": [row, row]}), json.dumps({"requests": [{"id": rid}]})):
+            (self.home / "requests.json").write_text(broken, "utf-8")
+            for command in commands:
+                proc = self.cli(*command)
+                self.assertEqual(proc.returncode, 2, (broken, command))
+                self.assertIn("requests.json을 읽지 못함", proc.stderr)
+            self.assertEqual((self.home / "requests.json").read_text("utf-8"), broken)
+        (self.home / "requests.json").write_text(good, "utf-8")
+        for broken in ("{", "[]", '{"keep_days": -1}', '{"keep_days": "3"}', '{"skip_prefixes": "x"}', '{"skip_prefixes": [""]}', '{"skip": []}'):
+            (self.home / "requests-config.json").write_text(broken, "utf-8")
+            proc = self.cli("sync")
+            self.assertEqual(proc.returncode, 2, broken)
+            self.assertIn("requests-config.json", proc.stderr)
+        (self.home / "requests-config.json").unlink()
+        (self.home / "requests-archive.jsonl").write_text('{"id": "r-1"\n', "utf-8")
+        self.assertEqual(self.cli("sync").returncode, 2)
+        self.assertEqual((self.home / "requests-archive.jsonl").read_text("utf-8"), '{"id": "r-1"\n')
+        self.assertEqual((self.home / "requests.json").read_text("utf-8"), good)
+        (self.home / "requests-archive.jsonl").unlink()
+        missing = self.cli("ingest", "--transcript", str(self.home / "nowhere.jsonl"))
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(self.cli("ingest").returncode, 2)   # 읽을 것을 주지 않았다
+
+    def test_a_write_that_dies_leaves_the_old_file_whole(self):
+        self.ingest([said("요청", "u1")])
+        before = (self.home / "requests.json").read_bytes()
+        with mock.patch.object(request_log.os, "replace", side_effect=OSError("죽음")):
+            with self.assertRaises(OSError):
+                request_log.write(self.home / "requests.json", "{}")
+        self.assertEqual((self.home / "requests.json").read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir() if p.name.startswith("requests")), ["requests.json", "requests.md"])
+
+    def test_strings_that_look_like_keys_are_masked_before_anything_is_stored(self):
+        secrets = ["sk-" + "a1B2c3D4" * 4, "gh" + "p_" + "A1b2C3d4E5" * 3, "AK" + "IA" + "ABCDEFGH12345678", "xox" + "b-1234567890-abcdefghij",
+                   "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+                   "Zx9" + "Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LzXcVbNm"]
+        texts = [f"이 키로 해 줘 {secrets[0]} 그리고 {secrets[1]}", f"AWS는 {secrets[2]}", f"slack {secrets[3]} jwt {secrets[4]}",
+                 "password: hunter2!! 로 들어가", "api_key=abc123 token = \"q1w2e3\"", f"Authorization: Bearer {secrets[5]}",
+                 "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEvQIBADAN\n-----END RSA " + "PRIVATE KEY----- 이걸로",
+                 "커밋 0123456789abcdef0123456789abcdef01234567 은 그대로 둔다"]
+        self.ingest([said(text, f"u{n}") for n, text in enumerate(texts)])
+        self.cli("set", self.stored()[0]["id"], "--note", f"메모에도 {secrets[0]}")
+        dump = "".join((self.home / name).read_text("utf-8") for name in ("requests.json", "requests.md"))
+        for secret in secrets + ["hunter2", "abc123", "q1w2e3", "MIIEvQIBADAN"]:
+            self.assertNotIn(secret, dump)
+        stored = {r["text"] for r in self.stored()}
+        self.assertIn("이 키로 해 줘 [가림] 그리고 [가림]", stored)
+        self.assertIn("password: [가림] 로 들어가", stored)
+        self.assertIn("api_key=[가림] token = [가림]", stored)
+        self.assertIn("Authorization: Bearer [가림]", stored)
+        self.assertIn("[가림] 이걸로", stored)
+        self.assertIn("커밋 0123456789abcdef0123456789abcdef01234567 은 그대로 둔다", stored)
+        self.assertEqual(request_log.mask(f"같은 글 {secrets[0]}"), request_log.mask("같은 글 " + "sk-" + "z9Y8x7W6" * 4))   # 가린 뒤에 같은 글로 센다
+
+    def test_check_lists_open_requests_tied_to_no_task_oldest_first(self):
+        self.assertEqual(self.cli("check").returncode, 0)
+        self.assertIn("누락 의심 0개", self.cli("check").stdout)
+        self.task("pay-fix", project="acme-web")
+        self.ingest([said("둘째", "u2", "2026-01-11T00:00:00.000Z"), said("첫째", "u1", "2026-01-10T00:00:00.000Z"), said("이은 것", "u3"), said("끝난 것", "u4")])
+        ids = {r["text"]: r["id"] for r in self.stored()}
+        self.cli("set", ids["이은 것"], "--task", "pay-fix")
+        self.cli("set", ids["끝난 것"], "--status", "done")
+        out = self.cli("check")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("누락 의심 2개", out.stdout)
+        self.assertLess(out.stdout.index("첫째"), out.stdout.index("둘째"))
+        self.assertNotIn("이은 것", out.stdout)
+        self.assertNotIn("끝난 것", out.stdout)
+        self.assertIn(f"request_log.py set {ids['첫째']} --task <작업 id>", out.stdout)
+        data = json.loads(self.cli("check", "--json").stdout)
+        self.assertEqual([r["text"] for r in data["unlinked"]], ["첫째", "둘째"])
+        board = self.board()
+        self.assertIn("요청: 열린 것 3개 · 작업에 잇지 않은 것 2개(누락 의심. `request_log.py check`)", board.splitlines())
+
+    def test_board_is_quiet_without_a_request_log_and_loud_when_it_is_broken(self):
+        self.assertNotIn("요청:", self.board())
+        (self.home / "requests.json").write_text("{", "utf-8")
+        out = self.board()
+        self.assertIn("요청: 읽지 못함", out)
+        self.assertIn("requests.json을 읽지 못함", self.section("경고", out))
+
+
+class RequestDocs(unittest.TestCase):
+    def read(self, name):
+        return (SKILL / name).read_text("utf-8")
+
+    def test_skill_runs_the_log_when_it_looks_at_the_board(self):
+        step1 = self.read("SKILL.md").split("### 1.")[1].split("### 2.")[0]
+        for need in ("`request_log.py ingest`", "`sync`", "작업에 잇거나 done으로 표시한다", "잇지 않은 요청이 남으면 보고에 올린다", "references/requests.md"):
+            self.assertIn(need, step1)
+        self.assertLessEqual(len(self.read("SKILL.md").splitlines()), 100)
+
+    def test_reference_matches_the_code(self):
+        doc = self.read("references/requests.md")
+        for need in ("`requests.json`", "`requests.md`", "`requests-archive.jsonl`", "`requests-config.json`", f"{request_log.KEEP_DAYS}일", "`skip_prefixes`",
+                     "`keep_days`", "`[가림]`", "미분류", "`queued_command`", "손으로 고친 것은 덮어쓴다", "다시 열린다", "두 번 돌려도 같은 결과", "누락 의심",
+                     "기본 목록은 비어 있다", "`set`"):
+            self.assertIn(need, doc, need)
+        for name in ("requests.json", "requests.md", "requests-archive.jsonl", "requests-config.json"):
+            self.assertIn(name, (request_log.FILE, request_log.VIEW, request_log.ARCHIVE, request_log.CONFIG))
+        self.assertIn("표준 라이브러리만", self.read("scripts/request_log.py"))
+
+
 class Package(Base):
     def test_templates_are_inert(self):
         for name in ("focus.md", "decisions.md", "projects.md"):
