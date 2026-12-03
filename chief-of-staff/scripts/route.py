@@ -13,6 +13,9 @@
 --task   작업 id. 주면 Codex 인자에 그 작업의 결과 폴더(tasks/<id>/out) 실제 경로를 넣는다
 --workspace  작업자를 띄울 작업 공간. 상태 폴더가 그 안에 있으면 Codex로 띄우지 않는다. ship·run을 Codex로 띄우려면 꼭 준다
 --not-model  이 별칭의 Claude 모델은 고르지 않는다. 만든 모델과 다른 Claude 모델이 봐야 할 때
+--need-gb  새 작업 공간이 쓸 크기(GiB). 디스크가 한도 이상이거나 이만큼 더 쓰면 한도에 닿으면 `띄워도 되나: 아니오`다. 없으면 지금 사용률만 본다
+--resume   작업 공간을 새로 만들지 않는 이어 시키기. 디스크 판정을 하지 않는다
+--disk     시험용. 디스크를 재는 대신 읽을 disk.py measure --json 파일
 
 모델 이름은 여기 박지 않는다. Claude는 별칭(fable·opus·sonnet), Codex는 설정 파일의 기본 모델을 쓴다.
 Codex 모델을 정하려면 상태 폴더의 routing.json에 {"codex_model": "…", "codex_review_model": "…"}을 둔다.
@@ -28,6 +31,10 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True   # 설치된 스킬 폴더에 __pycache__를 남기지 않는다
+sys.path.append(str(Path(__file__).resolve().parent))   # -I로 돌리면 이 폴더가 경로에 없다
+import disk  # noqa: E402
 
 OUT = 97          # 이만큼 썼으면 닿은 것으로 본다(%)
 TIGHT_USED = 85   # 속도와 상관없이 아낀다(%)
@@ -427,8 +434,13 @@ def main(argv=None):
     parser.add_argument("--not-model", choices=["fable", "opus", "sonnet"], help="고르지 않을 Claude 별칭")
     parser.add_argument("--home", default=os.environ.get("CHIEF_OF_STAFF_HOME") or "~/.chief-of-staff", help="상태 폴더")
     parser.add_argument("--now", help="시험용 현재 시각(ISO 8601)")
+    parser.add_argument("--need-gb", type=float, help="새 작업 공간이 쓸 크기(GiB)")
+    parser.add_argument("--resume", action="store_true", help="작업 공간을 새로 만들지 않는 이어 시키기")
+    parser.add_argument("--disk", help="시험용. 재는 대신 읽을 disk.py measure --json 파일")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.need_gb is not None and (args.resume or not math.isfinite(args.need_gb) or not 0 <= args.need_gb <= 1e6):
+        parser.error("--need-gb는 0 이상의 숫자이고 --resume과 함께 쓰지 않는다")
     if args.other_eyes and args.kind == "ship":
         parser.error("--other-eyes는 scout와 run에만 쓴다. 독립 리뷰는 고치는 일이 아니다")
 
@@ -462,6 +474,16 @@ def main(argv=None):
             blocked = "--workspace <작업 공간>을 줘야 Codex 작업자의 쓰기 범위에 brief가 없는지 볼 수 있다. 붙여서 다시 돌린다"
         if blocked:  # 승인 원문과 checked가 든 brief는 작업자가 쓸 수 없는 곳에 있어야 한다
             result.update(spawn=False, spawn_why=blocked, reset=None)
+    result["disk"] = None if args.resume else disk.gate(home, args.need_gb or 0.0, fake=args.disk)
+    if args.resume:
+        result["spawn_why"] += " · 디스크 판정 없음(--resume: 작업 공간을 새로 만들지 않는 이어 시키기)"
+    elif result["disk"]["verdict"] == "허용":
+        result["spawn_why"] += " · " + result["disk"]["why"]
+    else:  # 보류와 모름. 못 띄우는데 리셋권을 물을 까닭이 없다
+        why = result["disk"]["why"] + (". 만들지 않는 쪽으로 다룬다" if result["disk"]["verdict"] == "모름" else
+                                       ". 새 작업 공간·세션을 만들지 않고 대기열에 넣는다: "
+                                       f"disk_queue.py add {args.task or '<id>'} --need-gb {args.need_gb or 0:g}")
+        result.update(spawn=False, reset=None, spawn_why=why if result["spawn"] is not False else result["spawn_why"] + " · " + why)
     out_dir = str(home / "tasks" / args.task / "out") if args.task else "<상태>/tasks/<id>/out"
     launch_args = launch(result, args.kind, out_dir)
     preview = result["provider"] == "codex" and not args.task

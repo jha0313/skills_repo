@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""inbox.py·route.py·usage.py와 틀 검사. 표준 라이브러리, 임시 폴더만 쓴다. 네트워크·유료 호출 없음."""
+"""inbox.py·route.py·usage.py·disk.py·disk_queue.py와 틀 검사. 표준 라이브러리, 임시 폴더만 쓴다. 네트워크·유료 호출 없음."""
 import datetime as dt
 import hashlib
 import json
@@ -22,8 +22,16 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(SKILL / "scripts"))
 import route  # noqa: E402
 import usage  # noqa: E402
+import disk  # noqa: E402
+import disk_queue  # noqa: E402
 TODAY = "2026-01-18"
 DONE = "RESULT: done\nSUMMARY: 끝냈다\nEVIDENCE: make test → 12 passed\n"
+GIB = 2 ** 30
+
+
+def fake_disk(used, avail, total=None):
+    """GiB로 준 가짜 측정값. 시험은 이 기계의 디스크 숫자에 기대지 않는다."""
+    return {"total": int((total or used + avail) * GIB), "used": int(used * GIB), "avail": int(avail * GIB)}
 
 
 class Base(unittest.TestCase):
@@ -53,8 +61,16 @@ class Base(unittest.TestCase):
     def focus(self, text):
         (self.home / "focus.md").write_text(text, "utf-8")
 
-    def run_raw(self, home=None, *args):
+    def disk_file(self, used=50, avail=50):
+        path = Path(f"{self.home}-disk.json")   # 상태 폴더 밖에 둔다. 보고판이 읽는 폴더를 바꾸지 않는다
+        self.addCleanup(path.unlink, missing_ok=True)
+        path.write_text(json.dumps(fake_disk(used, avail)), "utf-8")
+        return str(path)
+
+    def run_raw(self, home=None, *args, real_disk=False):
         env = {**os.environ, "CHIEF_OF_STAFF_HOME": str(home or self.home)}
+        if "--disk" not in args and not real_disk:   # 보고판 시험은 이 기계의 디스크를 재지 않는다
+            args = (*args, "--disk", self.disk_file())
         return subprocess.run([sys.executable, "-I", str(INBOX), "--today", TODAY, *args],
                               capture_output=True, text=True, encoding="utf-8", env=env, timeout=30)
 
@@ -196,6 +212,7 @@ class Managers(Base):
     def test_unmanaged_board_is_byte_for_byte_unchanged(self):
         self.task("plain")
         expected = (f"상태 폴더: {self.home} · 오늘 {TODAY}\n"
+                    "디스크: 50% 사용 · 한도 90% · 대기열 0개\n"
                     "== 지금 볼 것 (0)\n  없음\n"
                     "나머지: 내 차례 0 · 읽을 것 0 · 작업 중 1 · 끝남 0\n"
                     "== 내 차례 (0)\n== 읽을 것 (0)\n== 작업 중 (1)\n"
@@ -955,7 +972,7 @@ class RouteBalance(Base):
         buf = io.StringIO()
         with mock.patch.object(route.subprocess, "run", side_effect=error, return_value=response) as run:
             with contextlib.redirect_stdout(buf):
-                route.main(["--home", str(self.home), "--kind", "scout", "--level", "high", *extra])
+                route.main(["--home", str(self.home), "--kind", "scout", "--level", "high", "--disk", self.disk_file(), *extra])
         return buf.getvalue(), run
 
     def test_missing_usage_reads_sibling_script(self):
@@ -971,6 +988,7 @@ class RouteBalance(Base):
         scripts.mkdir()
         route_script = scripts / "route.py"
         shutil.copyfile(SKILL / "scripts/route.py", route_script)
+        shutil.copyfile(SKILL / "scripts/disk.py", scripts / "disk.py")
         fixed = {"claude": TIGHT, "codex": SPARE, "mem_free_pct": 60,
                  "cli": {"claude": True, "codex": True}}
         (scripts / "usage.py").write_text(
@@ -979,7 +997,7 @@ class RouteBalance(Base):
             f"print(json.dumps({fixed!r}))\n", "utf-8")
         # --usage를 생략하는 실제 프로세스 시험은 복사한 route와 가짜 usage만 쓴다.
         proc = subprocess.run([sys.executable, "-I", str(route_script), "--home", str(self.home),
-                               "--kind", "scout", "--level", "high", "--json"],
+                               "--kind", "scout", "--level", "high", "--json", "--disk", self.disk_file()],
                               capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((scripts / "called").read_text(), "fake usage only")
@@ -1024,6 +1042,8 @@ class RouteCli(Base):
         if usage_ is not None:
             (self.home / "usage.json").write_text(json.dumps(usage_), "utf-8")
             args = (*args, "--usage", str(self.home / "usage.json"))
+        if "--disk" not in args:
+            args = (*args, "--disk", self.disk_file())
         return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), *args],
                               capture_output=True, text=True, encoding="utf-8", input=stdin, timeout=30, cwd=cwd)
 
@@ -1095,7 +1115,8 @@ class RouteCli(Base):
         def ask(*more):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                route.main(["--home", str(self.home), "--level", "mid", "--without", "claude", "--usage", str(usage_file), "--json", *more])
+                route.main(["--home", str(self.home), "--level", "mid", "--without", "claude", "--usage", str(usage_file), "--json",
+                            "--disk", self.disk_file(), *more])
             return json.loads(buf.getvalue())
         self.assertIn("--workspace <작업 공간>을 줘야", ask("--kind", "ship", "--task", "t1")["spawn_why"])
         self.assertIs(ask("--kind", "ship", "--task", "t1", "--workspace", "/opt/proj")["spawn"], True)
@@ -2212,6 +2233,398 @@ content:"red #abc"; background-image:url("data:image/svg+xml,<svg fill='red'/>" 
         result = self.cli("check", self.page)
         self.assertEqual(result.returncode, 1)
         self.assertIn("boolean", result.stderr)
+
+
+DF_MAC = """Filesystem   1024-blocks      Used Available Capacity  Mounted on
+/dev/disk3s5   239362496 190681652  19886380    91%    /System/Volumes/Data
+"""
+DF_LINUX = """Filesystem     1024-blocks     Used Available Capacity Mounted on
+map auto home     76887154 49165264  27705506      64% /mnt/my data
+"""
+
+
+class Disk(Base):
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/disk.py"), *args, "--home", str(self.home)],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def config(self, text):
+        (self.home / "disk.json").write_text(text, "utf-8")
+
+    def df(self, out="", code=0, error=None):
+        return mock.patch.object(disk.subprocess, "run", side_effect=error,
+                                 return_value=subprocess.CompletedProcess([], code, out, ""))
+
+    def test_rate_is_used_over_used_plus_avail_like_df(self):
+        """컨테이너 전체 크기가 아니라 df의 Capacity와 같은 값이다. 봉인된 시스템 볼륨이 아니라 준 경로의 볼륨을 잰다."""
+        with self.df(DF_MAC) as run:
+            seen = disk.measure(str(self.home))
+        self.assertEqual(run.call_args.args[0], ["df", "-kP", str(self.home)])
+        self.assertEqual((seen["total"], seen["used"], seen["avail"]), (239362496 * 1024, 190681652 * 1024, 19886380 * 1024))
+        self.assertAlmostEqual(disk.rate(seen), 100 * 190681652 / (190681652 + 19886380))
+        self.assertEqual(disk.shown(disk.rate(seen)), "90.5")   # 내려서 보인다. df는 올려 91%로 보인다
+        with self.df(DF_LINUX):   # 이름과 마운트 자리에 빈칸이 있어도 숫자 칸을 읽는다
+            self.assertEqual(disk.measure("/mnt/my data")["used"], 49165264 * 1024)
+
+    def test_real_df_can_be_read_here(self):
+        seen = disk.measure(str(self.home))
+        self.assertGreater(seen["used"] + seen["avail"], 0)
+        self.assertTrue(0 <= disk.rate(seen) <= 100)
+
+    def test_below_at_and_above_the_limit(self):
+        verdict = lambda used, need=0: disk.gate(self.home, need, fake=self.disk_file(used, 100 - used))["verdict"]  # noqa: E731
+        self.assertEqual(verdict(89.9), "허용")
+        self.assertEqual(verdict(90), "보류")     # 정확히 한도면 보류
+        self.assertEqual(verdict(95), "보류")
+
+    def test_need_that_would_cross_the_limit_is_held(self):
+        ask = lambda need: disk.gate(self.home, need, fake=self.disk_file(80, 20))  # noqa: E731
+        self.assertEqual(ask(9.9)["verdict"], "허용")
+        held = ask(10)
+        self.assertEqual((held["verdict"], held["now"], held["after"], held["limit"]), ("보류", 80.0, 90.0, 90))
+        self.assertEqual(held["why"], "디스크 80%, 10 GiB를 더 쓰면 90% ≥ 한도 90%")
+        self.assertEqual(ask(0)["why"], "디스크 80%(한도 90%)")
+        self.assertEqual(ask(500)["verdict"], "보류")   # 남은 것보다 큰 값
+
+    def test_unmeasurable_is_unknown_and_never_allowed(self):
+        failures = [self.df(code=1), self.df("Filesystem\n"), self.df("no numbers here\nat all\n"),
+                    self.df(error=FileNotFoundError("df")), self.df(error=subprocess.TimeoutExpired("df", 15)),
+                    self.df("Filesystem 1024-blocks Used Available Capacity Mounted on\nnone 0 0 0 0% /x\n")]
+        for failing in failures:
+            with failing:
+                result = disk.gate(self.home, 1)
+            self.assertEqual(result["verdict"], "모름")
+            self.assertIn("재지 못함", result["why"])
+        for broken in ("not json", "[]", '{"used": 1}', '{"total": 1, "used": -1, "avail": 1}', '{"total": 1, "used": true, "avail": 1}',
+                       '{"total": 1, "used": 0, "avail": 0}'):
+            (self.home / "seen.json").write_text(broken, "utf-8")
+            self.assertEqual(disk.gate(self.home, 1, fake=str(self.home / "seen.json"))["verdict"], "모름", broken)
+        self.assertEqual(disk.gate(self.home, 1, fake=str(self.home / "missing.json"))["verdict"], "모름")
+        self.assertEqual(disk.gate(self.home / "missing", 0)["verdict"], "모름")   # 없는 상태 폴더
+
+    def test_limit_comes_from_one_config_file_and_is_checked(self):
+        self.assertEqual(disk.limit_of(self.home), 90)
+        self.assertEqual(disk.LIMIT, 90)
+        self.config('{"limit_pct": 80}')
+        self.assertEqual(disk.limit_of(self.home), 80)
+        self.assertEqual(disk.gate(self.home, 0, fake=self.disk_file(85, 15))["verdict"], "보류")
+        self.config('{"limit_pct": 92.5}')
+        self.assertEqual(disk.gate(self.home, 0, fake=self.disk_file(92, 8))["verdict"], "허용")
+        for broken in ("", "{", "[90]", "90", '{"limit_pct": "90"}', '{"limit_pct": true}', '{"limit_pct": 0}', '{"limit_pct": 100}',
+                       '{"limit_pct": -5}', '{"limit_pct": 150}', '{"limit_pct": NaN}', '{"limit": 90}', '{"limit_pct": 90, "x": 1}', "{}"):
+            self.config(broken)
+            with self.assertRaises(disk.BadDisk, msg=broken):
+                disk.limit_of(self.home)
+            result = disk.gate(self.home, 0, fake=self.disk_file(10, 90))
+            self.assertEqual(result["verdict"], "모름", broken)   # 깨진 설정을 기본값으로 넘기지 않는다
+            self.assertIn("disk.json", result["why"])
+        (self.home / "disk.json").unlink()
+        (self.home / "disk.json").mkdir()
+        self.assertEqual(disk.gate(self.home, 0, fake=self.disk_file(10, 90))["verdict"], "모름")
+
+    def test_check_exit_codes_are_allow_0_hold_1_unknown_2(self):
+        ok = self.cli("check", "--need-gb", "2", "--disk", self.disk_file(50, 50))
+        self.assertEqual((ok.returncode, ok.stderr), (0, ""))
+        self.assertIn("판정: 허용", ok.stdout)
+        self.assertIn("디스크: 지금 50% · 2 GiB를 더 쓰면 52% · 한도 90%", ok.stdout)
+        self.assertIn("필요: 2 GiB(--need-gb로 받음)", ok.stdout)
+        held = self.cli("check", "--need-gb", "2", "--disk", self.disk_file(89, 11))
+        self.assertEqual(held.returncode, 1)
+        self.assertIn("판정: 보류", held.stdout)
+        self.assertIn("지금 89% · 2 GiB를 더 쓰면 91% · 한도 90%", held.stdout)
+        self.assertIn("disk_queue.py add <작업 id> --need-gb 2", held.stdout)
+        data = json.loads(self.cli("check", "--need-gb", "0", "--disk", self.disk_file(91, 9), "--json").stdout)
+        self.assertEqual((data["verdict"], data["now"], data["limit"], data["need_gb"]), ("보류", 91.0, 90, 0))
+        self.config("{")
+        unknown = self.cli("check", "--need-gb", "2", "--disk", self.disk_file(10, 90))
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn("판정: 모름", unknown.stdout)
+        self.assertIn("만들지 않는 쪽", unknown.stdout)
+        self.assertEqual(json.loads(self.cli("check", "--disk", self.disk_file(), "--json").stdout)["verdict"], "모름")
+        for bad in (["check", "--need-gb", "-1"], ["check", "--need-gb", "nan"], ["check", "--need-gb", "x"]):
+            self.assertEqual(self.cli(*bad, "--disk", self.disk_file()).returncode, 2, bad)
+
+    def test_measure_prints_the_numbers(self):
+        (self.home / "seen.json").write_text(json.dumps(fake_disk(181.5, 18.5, total=228)), "utf-8")
+        out = self.cli("measure", "--disk", str(self.home / "seen.json"))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "디스크: 90.7% 사용 · 한도 90% · 쓴 것 181.5 GiB · 남은 것 18.5 GiB · 전체 228 GiB · 잰 곳 "
+                         + str(self.home / "seen.json"))
+        data = json.loads(self.cli("measure", "--disk", str(self.home / "seen.json"), "--json").stdout)
+        self.assertEqual((data["total"], data["used"], data["avail"], data["limit"]), (228 * GIB, int(181.5 * GIB), int(18.5 * GIB), 90))
+        self.assertAlmostEqual(data["pct"], 90.75)
+        real = self.cli("measure", "--path", str(self.home / "user-home"), "--json")   # 실제 df로도 같은 모양이 나온다
+        self.assertEqual(real.returncode, 0, real.stderr)
+        self.assertLessEqual({"path", "total", "used", "avail", "pct", "limit"}, set(json.loads(real.stdout)))
+        self.assertEqual(self.cli("measure", "--path", str(self.home / "nowhere")).returncode, 2)
+
+    def repo(self, count):
+        repo = self.home / "proj"
+        git = lambda *args: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],  # noqa: E731
+                                           check=True, capture_output=True, timeout=60)
+        repo.mkdir()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "start")
+        for n in range(count):
+            git("worktree", "add", "-q", "--detach", str(self.home / "worktrees" / f"w{n}"))
+        return repo
+
+    def test_need_is_the_median_of_the_same_repo_worktrees(self):
+        repo = self.repo(3)
+        sizes = {"w0": 1 * GIB, "w1": int(2.31 * GIB), "w2": 9 * GIB}
+        with mock.patch.object(disk, "tree_size", side_effect=lambda path: sizes[Path(path).name]):
+            need, why = disk.estimate(str(repo))
+        self.assertEqual(need, 2.4)   # 중앙값을 0.1 GiB로 올린다
+        self.assertEqual(why, "같은 저장소 worktree 3개 크기의 중앙값(가장 작은 것 1 · 가장 큰 것 9 GiB)")
+        shutil.rmtree(self.home / "worktrees" / "w2")   # 폴더가 사라진 worktree는 세지 않는다
+        with mock.patch.object(disk, "tree_size", side_effect=lambda path: sizes[Path(path).name]):
+            self.assertEqual(disk.estimate(str(repo))[0], 1.7)   # 짝수 개면 가운데 둘의 평균
+        out = self.cli("check", "--repo", str(repo), "--disk", self.disk_file()).stdout
+        self.assertRegex(out, r"필요: [\d.]+ GiB\(같은 저장소 worktree 2개 크기의 중앙값")
+
+    def test_need_falls_back_to_the_default(self):
+        repo = self.repo(0)
+        self.assertEqual(disk.estimate(str(repo)), (disk.NEED_GB, "기본값. 같은 저장소에 다른 worktree가 없음"))
+        self.assertEqual(disk.estimate(None), (disk.NEED_GB, "기본값. --repo를 주면 같은 저장소의 worktree 크기로 어림한다"))
+        need, why = disk.estimate(str(self.home / "tasks"))   # git 저장소가 아니다
+        self.assertEqual(need, disk.NEED_GB)
+        self.assertIn("기본값. worktree 목록을 읽지 못함", why)
+        out = self.cli("check", "--disk", self.disk_file(50, 50)).stdout
+        self.assertIn(f"필요: {disk.NEED_GB:g} GiB(기본값. --repo를 주면", out)
+        self.assertEqual(self.cli("check", "--need-gb", "1", "--repo", str(repo), "--disk", self.disk_file()).returncode, 2)   # 둘 다는 안 된다
+
+    def test_tree_size_counts_blocks_without_following_links(self):
+        folder = self.home / "sized"
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "big").write_bytes(os.urandom(GIB // 512))   # 2 MiB
+        (folder / "link").symlink_to(SKILL)
+        size = disk.tree_size(str(folder))
+        self.assertTrue(GIB // 512 <= size < GIB // 128, size)
+
+
+class DiskQueue(Base):
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/disk_queue.py"), *args, "--home", str(self.home)],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def add(self, tid, need="1", *more):
+        if not (self.home / "tasks" / tid).exists():
+            self.task(tid, kind="ship", started="")
+        return self.cli("add", tid, "--need-gb", need, *more)
+
+    def stored(self):
+        return json.loads((self.home / "disk-queue.json").read_text("utf-8"))["items"]
+
+    def test_add_keeps_order_and_one_entry_per_task(self):
+        first = self.add("a-one", "2", "--why", "worktree", "--now", "2026-01-10T12:00:00+09:00")
+        self.assertEqual((first.returncode, first.stderr), (0, ""))
+        self.assertIn("넣음: a-one · 순서 1 · 필요 2 GiB", first.stdout)
+        self.add("b-two", "0.5")
+        again = self.add("a-one", "3", "--now", "2026-01-11T12:00:00+09:00")
+        self.assertEqual(again.returncode, 0)
+        self.assertIn("이미 있음: a-one · 순서 1", again.stdout)
+        items = self.stored()
+        self.assertEqual([i["id"] for i in items], ["a-one", "b-two"])
+        self.assertEqual(items[0], {"id": "a-one", "need_gb": 3, "why": "worktree", "added": "2026-01-10T12:00:00+09:00"})
+        listed = self.cli("list").stdout
+        self.assertIn("대기열 2개", listed)
+        self.assertLess(listed.index("1. a-one · 필요 3 GiB · 넣은 때 2026-01-10T12:00:00+09:00 · worktree"), listed.index("2. b-two · 필요 0.5 GiB"))
+        self.assertEqual(os.stat(self.home / "disk-queue.json").st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir() if "queue" in p.name), ["disk-queue.json"])   # 임시 파일이 남지 않는다
+
+    def test_add_rejects_tasks_without_an_open_brief(self):
+        for bad in ("ghost", "Bad_Id", "../x", ""):
+            proc = self.cli("add", bad, "--need-gb", "1")
+            self.assertEqual(proc.returncode, 2, bad)
+        self.assertIn("brief가 없는 작업", self.cli("add", "ghost", "--need-gb", "1").stderr)
+        self.task("shut", kind="ship", closed="2026-01-16 머지")
+        self.assertIn("닫힌 작업", self.cli("add", "shut", "--need-gb", "1").stderr)
+        self.task("fine")
+        for bad in ("-1", "nan", "inf", "x"):
+            self.assertEqual(self.cli("add", "fine", "--need-gb", bad).returncode, 2, bad)
+        self.assertFalse((self.home / "disk-queue.json").exists())
+        self.assertIn("대기열 0개", self.cli("list").stdout)
+
+    def test_next_takes_the_first_that_fits_in_the_order_added(self):
+        """앞의 큰 것이 못 나가도 뒤의 작은 것은 나간다. 한 번에 하나만 낸다."""
+        self.add("big", "15")
+        self.add("small", "5")
+        self.add("tiny", "0")
+        before = (self.home / "disk-queue.json").read_bytes()
+        out = self.cli("next", "--disk", self.disk_file(80, 20))
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        self.assertIn("나갈 것: small", out.stdout)
+        self.assertIn("1. big · 필요 15 GiB · 보류(디스크 80%, 15 GiB를 더 쓰면 95% ≥ 한도 90%)", out.stdout)
+        self.assertIn("2. small · 필요 5 GiB · 나갈 것", out.stdout)
+        self.assertIn("3. tiny · 필요 0 GiB · 기다림", out.stdout)
+        self.assertIn("disk_queue.py done small", out.stdout)
+        self.assertEqual((self.home / "disk-queue.json").read_bytes(), before)   # next는 읽기만 한다
+        data = json.loads(self.cli("next", "--disk", self.disk_file(80, 20), "--json").stdout)
+        self.assertEqual((data["next"], [i["state"] for i in data["items"]]), ("small", ["보류", "나갈 것", "기다림"]))
+        first = self.cli("next", "--disk", self.disk_file(50, 50))
+        self.assertIn("나갈 것: big", first.stdout)
+
+    def test_next_gives_nothing_at_the_limit_or_when_unmeasured(self):
+        empty = self.cli("next", "--disk", self.disk_file(50, 50))
+        self.assertEqual(empty.returncode, 1)
+        self.assertIn("나갈 것: 없음(대기열이 비었다)", empty.stdout)
+        self.add("a-one", "0")
+        self.add("b-two", "1")
+        full = self.cli("next", "--disk", self.disk_file(90, 10))
+        self.assertEqual(full.returncode, 1)
+        self.assertIn("나갈 것: 없음(기다리는 2개 가운데 지금 나갈 수 있는 것이 없다)", full.stdout)
+        (self.home / "disk.json").write_text("{", "utf-8")
+        unknown = self.cli("next", "--disk", self.disk_file(50, 50))
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn("나갈 것: 없음(디스크를 재지 못함", unknown.stdout)
+
+    def test_next_skips_tasks_whose_brief_is_gone_or_closed(self):
+        self.add("gone", "0")
+        self.add("shut", "0")
+        self.add("live", "0")
+        shutil.rmtree(self.home / "tasks" / "gone")
+        brief = self.home / "tasks" / "shut" / "brief.md"
+        brief.write_text(brief.read_text("utf-8").replace("started: ", "closed: 2026-01-16 그만둠\nstarted: "), "utf-8")
+        out = self.cli("next", "--disk", self.disk_file(50, 50)).stdout
+        self.assertIn("나갈 것: live", out)
+        self.assertIn("1. gone · 필요 0 GiB · 건너뜀(brief가 없는 작업. drop 한다)", out)
+        self.assertIn("2. shut · 필요 0 GiB · 건너뜀(닫힌 작업. drop 한다)", out)
+
+    def test_done_and_drop_remove_one_entry(self):
+        for tid in ("a-one", "b-two", "c-three"):
+            self.add(tid)
+        done = self.cli("done", "a-one")
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("꺼냄: a-one(띄움) · 남은 대기열 2개", done.stdout)
+        drop = self.cli("drop", "c-three")
+        self.assertIn("뺌: c-three(띄우지 않음) · 남은 대기열 1개", drop.stdout)
+        self.assertEqual([i["id"] for i in self.stored()], ["b-two"])
+        missing = self.cli("done", "a-one")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("대기열에 없음: a-one", missing.stderr)
+
+    def test_broken_queue_file_stops_every_command_and_is_left_alone(self):
+        self.task("a-one")
+        item = {"id": "a-one", "need_gb": 1, "why": "", "added": "2026-01-10T12:00:00+09:00"}
+        for broken in ("", "{", "[]", '{"items": {}}', '{"items": [1]}', json.dumps({"items": [{**item, "id": "A"}]}),
+                       json.dumps({"items": [{**item, "need_gb": -1}]}), json.dumps({"items": [{**item, "need_gb": True}]}),
+                       json.dumps({"items": [item, item]}), json.dumps({"items": [{"id": "a-one"}]}), json.dumps({"items": [], "x": 1})):
+            (self.home / "disk-queue.json").write_text(broken, "utf-8")
+            for command in (["add", "a-one", "--need-gb", "1"], ["list"], ["next", "--disk", self.disk_file()], ["done", "a-one"], ["drop", "a-one"]):
+                proc = self.cli(*command)
+                self.assertEqual(proc.returncode, 2, (broken, command))
+                self.assertIn("disk-queue.json을 읽지 못함", proc.stderr)
+            self.assertEqual((self.home / "disk-queue.json").read_text("utf-8"), broken)
+
+    def test_a_write_that_dies_leaves_the_old_file_whole(self):
+        self.add("a-one")
+        before = (self.home / "disk-queue.json").read_bytes()
+        self.task("b-two")
+        with mock.patch.object(disk_queue.os, "replace", side_effect=OSError("죽음")):
+            with self.assertRaises(OSError):
+                disk_queue.save(self.home, disk_queue.load(self.home) + [{"id": "b-two", "need_gb": 1, "why": "", "added": "x"}])
+        self.assertEqual((self.home / "disk-queue.json").read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir() if "queue" in p.name), ["disk-queue.json"])
+
+
+class DiskGate(Base):
+    """route.py의 `띄워도 되나`와 보고판에 디스크 판정이 붙는다."""
+    USAGE = {"claude": OK, "codex": OK, "mem_free_pct": 55}
+    run_route = RouteCli.run_route
+
+    def route(self, *args, used=50, usage_=None):
+        return self.run_route("--kind", "ship", "--level", "mid", *args, "--disk", self.disk_file(used, 100 - used), usage_=usage_ or self.USAGE)
+
+    def test_route_allows_below_the_limit(self):
+        out = self.route().stdout
+        self.assertIn("띄워도 되나: 예. 빈 메모리 55% · 디스크 50%(한도 90%)", out)
+        data = json.loads(self.route("--json", "--need-gb", "3").stdout)
+        self.assertEqual((data["spawn"], data["disk"]["verdict"], data["disk"]["after"]), (True, "허용", 53.0))
+
+    def test_route_says_no_and_points_at_the_queue(self):
+        out = self.route("--task", "pay-fix", used=91).stdout
+        self.assertIn("띄워도 되나: 아니오. 디스크 91% ≥ 한도 90%. 새 작업 공간·세션을 만들지 않고 대기열에 넣는다: disk_queue.py add pay-fix --need-gb 0", out)
+        out = self.route("--need-gb", "4", used=87).stdout
+        self.assertIn("띄워도 되나: 아니오. 디스크 87%, 4 GiB를 더 쓰면 91% ≥ 한도 90%. ", out)
+        self.assertIn("disk_queue.py add <id> --need-gb 4", out)
+        data = json.loads(self.route("--json", "--urgent", used=95, usage_={"claude": pool(99, 100), "fable": pool(99, 100), "mem_free_pct": 55,
+                                                                             "cli": {"codex": False}}).stdout)
+        self.assertEqual((data["spawn"], data["reset"], data["disk"]["verdict"]), (False, None, "보류"))   # 못 띄우는데 리셋권을 묻지 않는다
+
+    def test_route_treats_an_unreadable_disk_as_no(self):
+        (self.home / "disk.json").write_text('{"limit_pct": 500}', "utf-8")
+        out = self.route().stdout
+        self.assertIn("띄워도 되나: 아니오. 디스크를 재지 못함(disk.json", out)
+        self.assertIn("만들지 않는 쪽으로 다룬다", out)
+
+    def test_route_keeps_both_reasons_when_memory_is_low_too(self):
+        out = self.route(used=95, usage_={**self.USAGE, "mem_free_pct": 10}).stdout
+        self.assertIn("띄워도 되나: 아니오. 빈 메모리 10% < 30%. 끝난 세션을 닫을지 묻거나 기다린다 · 디스크 95% ≥ 한도 90%", out)
+        out = self.route(used=50, usage_={**self.USAGE, "mem_free_pct": 10}).stdout
+        self.assertIn("띄워도 되나: 아니오. 빈 메모리 10% < 30%. 끝난 세션을 닫을지 묻거나 기다린다 · 디스크 50%(한도 90%)", out)
+
+    def test_resuming_in_an_existing_workspace_is_not_gated(self):
+        out = self.route("--resume", used=99).stdout
+        self.assertIn("띄워도 되나: 예. 빈 메모리 55% · 디스크 판정 없음(--resume: 작업 공간을 새로 만들지 않는 이어 시키기)", out)
+        self.assertIsNone(json.loads(self.route("--resume", "--json", used=99).stdout)["disk"])
+        self.assertNotEqual(self.route("--resume", "--need-gb", "1").returncode, 0)   # 함께 쓰지 않는다
+
+    def inbox(self, used=50):
+        proc = self.run_raw(None, "--disk", self.disk_file(used, 100 - used))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_board_shows_the_disk_and_the_queue(self):
+        self.assertEqual(self.inbox().splitlines()[1], "디스크: 50% 사용 · 한도 90% · 대기열 0개")
+        for tid in ("b-two", "a-one"):
+            self.task(tid, kind="ship", started="")
+            subprocess.run([sys.executable, "-I", str(SKILL / "scripts/disk_queue.py"), "add", tid, "--need-gb", "1", "--home", str(self.home)],
+                           check=True, capture_output=True, timeout=30)
+        self.assertEqual(self.inbox().splitlines()[1], "디스크: 50% 사용 · 한도 90% · 대기열 2개(b-two, a-one). `disk_queue.py next`로 나갈 것을 본다")
+        self.assertEqual(self.inbox(used=93).splitlines()[1],
+                         "디스크: 93% 사용 · 한도 90% 이상이라 새 작업 공간·세션을 만들지 않는다 · 대기열 2개(b-two, a-one)")
+        self.assertNotIn("경고", self.inbox(used=93))
+
+    def test_board_reports_what_it_could_not_read(self):
+        (self.home / "disk-queue.json").write_text("{", "utf-8")
+        out = self.inbox()
+        self.assertEqual(out.splitlines()[1], "디스크: 50% 사용 · 한도 90% · 대기열 읽지 못함")
+        self.assertIn("disk-queue.json을 읽지 못함", self.section("경고", out))
+        (self.home / "disk-queue.json").unlink()
+        (self.home / "disk.json").write_text("{", "utf-8")
+        self.assertRegex(self.inbox().splitlines()[1], r"^디스크: 재지 못함\(disk\.json.*\) · 대기열 0개$")
+
+    def test_board_without_the_test_flag_measures_for_real(self):
+        proc = self.run_raw(real_disk=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertRegex(proc.stdout.splitlines()[1], r"^디스크: [\d.]+% 사용 · 한도 90%")
+
+
+class DiskDocs(unittest.TestCase):
+    def read(self, name):
+        return (SKILL / name).read_text("utf-8")
+
+    def test_skill_checks_the_disk_before_making_anything(self):
+        step3 = self.read("SKILL.md").split("### 3.")[1].split("### 4.")[0]
+        for need in ("`disk.py check`", "`보류`·`모름`이면 만들지 않고", "`disk_queue.py add`", "사용자에게 알린다", "references/dispatch.md#디스크-문지기와-대기열"):
+            self.assertIn(need, step3)
+        self.assertIn("`disk_queue.py next`", self.read("SKILL.md").split("### 1.")[1].split("### 2.")[0])
+        self.assertLessEqual(len(self.read("SKILL.md").splitlines()), 100)
+
+    def test_dispatch_doc_matches_the_code(self):
+        doc = self.read("references/dispatch.md").split("## 디스크 문지기와 대기열")[1].split("\n## ")[0]
+        for need in (f"없으면 {disk.LIMIT}%", "쓴 것 ÷ (쓴 것 + 남은 것)", "`df`의 Capacity", f"기본값 {disk.NEED_GB:g} GiB", "중앙값",
+                     "허용(종료 코드 0)", "보류(1)", "모름(2)", "`disk.json`", "`disk-queue.json`", "넣은 순서대로", "뒤의 작은 것이 먼저 나간다", "규칙일 뿐",
+                     "한 번에 하나", "`--resume`", "`done <id>`", "`drop <id>`", "지우지 않는다"):
+            self.assertIn(need, doc, need)
+        launch = self.read("references/dispatch.md").split("## 작업 공간")[1].split("## 띄우는 방법")[0]
+        self.assertIn("disk.py check", launch)   # worktree를 만들기 전에 잰다
+
+    def test_scripts_say_what_they_touch(self):
+        self.assertIn("실행하는 명령은 디스크를 재는 `df` 하나", self.read("scripts/inbox.py"))
+        for name in ("disk.py", "disk_queue.py"):
+            self.assertIn("표준 라이브러리만", self.read("scripts/" + name))
+        self.assertNotIn("import queue", self.read("scripts/disk_queue.py"))
 
 
 if __name__ == "__main__":

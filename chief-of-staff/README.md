@@ -97,6 +97,17 @@ python3 -I chief-of-staff/scripts/usage.py --herdr-agent <Claude 세션> \
 
 `usage.py`가 Claude 주간·Fable 주간·Codex 주간 사용량과 빈 메모리를 읽고, `route.py`가 작업 종류와 난이도(`high`·`mid`·`low`)에 맞춰 공급자·모델·effort와 그 까닭을 낸다. 모든 난이도에 Claude와 GPT 후보가 있고, 어려운 일도 주간 여유가 더 남는 공급자로 보낸다. Claude는 high·mid에 opus, low에 sonnet이 기본이며 Fable이 남으면 high에 쓴다. GPT 모델은 상태 폴더의 `routing.json`에서 정한다. 같은 상태끼리도 초기화 예상 잔량과 현재 잔량을 비교한다. `--usage`를 생략하면 로컬 사용량을 자동 읽고, 못 읽으면 첫 줄에 복구 명령을 보이며 가벼운 후보를 고른다. 독립 리뷰는 만든 공급자와 다른 곳으로 간다. high ship은 `<id>-review` scout 작업을 항상 제안한다. 다른 공급자의 한도가 바닥이면 같은 공급자의 다른 모델로 볼지 묻는 길을 함께 내며, 자동으로 대체하지 않는다. 빈 메모리가 30% 아래면 새 작업자를 띄우지 않는다. 리셋권은 묻기만 하고 쓰는 것은 사용자다. 기준과 Codex 작업자, 도는 작업자를 옮기는 조건은 [routing.md](references/routing.md)에 있다.
 
+## 디스크 문지기와 대기열
+
+```bash
+python3 -I chief-of-staff/scripts/disk.py measure                  # 읽기만 한다. 실행하는 명령은 df 하나
+python3 -I chief-of-staff/scripts/disk.py check --need-gb 2        # 허용 0 · 보류 1 · 모름 2
+python3 -I chief-of-staff/scripts/disk_queue.py add pay-fix --need-gb 2 --why "worktree"
+python3 -I chief-of-staff/scripts/disk_queue.py next               # 지금 나갈 수 있는 것 하나
+```
+
+디스크 사용률(쓴 것 ÷ (쓴 것 + 남은 것), `df`의 Capacity와 같은 값)이 한도 이상이거나 새 작업 공간을 만들면 한도에 닿을 때는 작업 공간과 세션을 만들지 않고 대기열에 넣는다. 한도는 상태 폴더의 `disk.json`(`{"limit_pct": 85}`)에서 읽고 없으면 90%다. 필요한 크기를 모르면 `--repo <프로젝트>`로 같은 저장소의 다른 worktree 크기 중앙값을 쓴다. `route.py`의 `띄워도 되나`와 보고판 둘째 줄에도 같은 판정이 나온다. 대기열은 넣은 순서대로 보며 지금 들어갈 수 있는 첫 작업을 하나씩 낸다(앞의 큰 것이 못 나가도 뒤의 작은 것이 먼저 나간다). 두 스크립트는 아무것도 지우지 않는다. 자리를 내는 일은 따로 묻는다. 규칙은 [dispatch.md](references/dispatch.md#디스크-문지기와-대기열)에 있다.
+
 ## 못 하는 것
 
 - **강제하지 못한다.** 규칙을 적은 지침이다. 에이전트가 어기면 막을 훅이 없고, 승인 기록은 잘못 적용하는 실수를 줄일 뿐 위조를 막지 못한다. 호스트의 권한 확인과 브랜치 보호를 켜 두고 쓴다.
