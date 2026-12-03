@@ -14,14 +14,16 @@ on은 --said가 정말 사용자의 말인지 확인하지 못하고 그대로 �
 지우는 것은 worktree(git worktree remove, force 없이)와 로컬 브랜치(git update-ref -d <ref> <판정한 커밋>: 브랜치가
 판정한 커밋에 그대로 있을 때만 지워진다)다. 원격 브랜치는 지우지 않고 남았다고만 알린다. 밖으로 나가는 명령은 없다.
 한 단계가 거부되면 그 작업 공간은 거기서 멈춘다. 지운 것마다 decisions.md에 한 줄을 덧붙인다.
-tasks/<id>/는 건드리지 않는다. 무시되는 파일(.gitignore)은 보지 않는다.
+tasks/<id>/는 건드리지 않는다. 무시되는 파일(.gitignore)은 보지 않는다. 추적 파일은 git status에 더해 바이트를 색인과 직접 견주고,
+지우면 함께 사라지는 기록(HEAD·브랜치의 reflog, ORIG_HEAD)에만 남은 커밋이 있으면 지우지 않는다.
 
-종료 코드 0은 끝까지 했다. 1은 지우다 거부된 단계가 있다. 2는 입력이나 상태 폴더를 읽지 못했다.
+종료 코드 0은 끝까지 했다. 1은 지우다 거부된 단계가 있거나 지운 것을 decisions.md에 적지 못했다. 2는 입력이나 상태 폴더를 읽지 못했다.
 """
 import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -42,26 +44,35 @@ PR_FIELDS = "number,state,url,headRefName,headRefOid,isCrossRepository,author"
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ORIGIN = re.compile(r"(?:https://(?P<h1>[A-Za-z0-9.-]+)/|ssh://git@(?P<h2>[A-Za-z0-9.-]+)/|git@(?P<h3>[A-Za-z0-9.-]+):)"
                     r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?")
+PATH = re.compile(r"""(?<![^\s(\[])(?:([`'"])(~?/.*?)\1|(~?/[^\s()\[\]`'",·]*)(\S*)|[`'"]~?/)""")   # 따옴표 안 | 맨 경로와 붙은 글자 | 닫히지 않은 따옴표
 BUSY = ("rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")   # 진행 중인 git 작업
 ELSEWHERE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
              "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE")   # 다른 저장소나 다른 색인을 보게 만드는 환경 변수
 
 
-def run(cmd, cwd=None, stdin=None, strip=True):
-    """(종료 코드, 표준 출력, 표준 오류). 실행하지 못했으면 종료 코드가 None이다.
+def run(cmd, cwd=None, stdin=None, strip=True, raw=False):
+    """(종료 코드, 표준 출력, 표준 오류). 실행하지 못했으면 종료 코드가 None이다. raw면 출력을 바이트 그대로 준다.
     커밋 계보를 바꿔 보이게 하는 것(grafts, replace)과 다른 저장소를 보게 하는 환경 변수는 끄고 돈다."""
     env = {k: v for k, v in os.environ.items() if k not in ELSEWHERE}
     env.update(LC_ALL="C", GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull)
     try:
-        p = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", env=env, timeout=120, **({"input": stdin} if stdin is not None else {}))
+        p = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, env=env, timeout=120,
+                           **({} if raw else {"text": True, "encoding": "utf-8", "errors": "replace"}),
+                           **({"input": stdin} if stdin is not None else {}))
     except (OSError, subprocess.TimeoutExpired) as error:
-        return None, "", str(error)
-    return (p.returncode, p.stdout.strip(), p.stderr.strip()) if strip else (p.returncode, p.stdout, p.stderr)
+        return None, b"" if raw else "", str(error)
+    return (p.returncode, p.stdout.strip(), p.stderr.strip()) if strip and not raw else (p.returncode, p.stdout, p.stderr)
 
 
-def git(where, *args):
-    return run(["git", "--no-optional-locks", "-C", where, *args])
+def git(where, *args, **more):
+    return run(["git", "--no-optional-locks", "-C", where, *args], **more)
+
+
+def is_branch(where, name):
+    """그 철자 그대로의 로컬 브랜치가 지금 있나. 대소문자를 가리지 않는 파일 시스템에서는 git이 철자가 다른 이름도
+    있다고 답하므로, 묻지 않고 git이 늘어놓은 이름과 견준다."""
+    code, out, _ = git(where, "for-each-ref", "--format=%(refname)", "refs/heads/")
+    return code == 0 and "refs/heads/" + name in out.splitlines()
 
 
 def one_line(text):
@@ -119,9 +130,8 @@ def switch(args, home, when):
         return 2
     if args.cmd == "on":
         base = args.base[len("refs/heads/"):] if args.base.startswith("refs/heads/") else args.base   # 판정은 짧은 이름으로 견준다
-        known = any(git(args.repo, "show-ref", "--verify", "-q", ref + base)[0] == 0 for ref in ("refs/heads/", "refs/remotes/origin/"))
-        if not one_line(base) or base.startswith("refs/") or git(args.repo, "check-ref-format", "--branch", base)[0] != 0 or not known:
-            print("cleanup.py: 켜지 않음. --base가 그 저장소에 있는 브랜치 이름이 아니다", file=sys.stderr)
+        if not one_line(base) or not is_branch(args.repo, base):
+            print("cleanup.py: 켜지 않음. --base가 그 저장소에 있는 로컬 브랜치의 이름 그대로가 아니다", file=sys.stderr)
             return 2
         note(home, f'- {when} {repo} 규칙 켬(cleanup) | 원문: "{said}" | 기준 브랜치 {base}')   # 켤 때는 기록이 먼저다
         rules[repo] = {"base": base, "since": when, "said": said}
@@ -171,17 +181,44 @@ def busy_dirs():
 
 
 def paths_in(text):
-    """글에 적힌 절대 경로들(~ 포함)을 실제 경로로 바꿔 돌려준다. `..`과 링크가 풀린다."""
+    """글에 적힌 절대 경로들(~ 포함)을 실제 경로로 바꿔 돌려준다. `..`과 링크가 풀린다. 어디까지가 경로인지 모르는 것은 None이다.
+    따옴표로 감싼 경로는 닫는 따옴표까지(공백 포함)다. 감싸지 않은 경로는 공백에서 끝나고, 바로 뒤에 닫는 괄호·쉼표 말고
+    다른 글자(여는 괄호, 따옴표 등)가 붙어 있으면 모르는 것이다."""
     found = []
-    for m in re.finditer(r"""(?<![^\s(\[])([`'"]?)(~?/[^\s()\[\]`'",·]+)""", text):
-        if not m[1] or text[m.end():m.end() + 1] == m[1]:   # 따옴표로 연 경로가 공백에서 잘렸으면 무슨 경로인지 모르는 것이다
-            found.append(os.path.realpath(os.path.expanduser(m[2])))
+    for m in PATH.finditer(text):
+        known = m[2] if m[2] is not None else m[3] if m[3] is not None and re.fullmatch(r"(?:[)\],·][)\],·.:;]*)?", m[4]) else None
+        found.append(os.path.realpath(os.path.expanduser(known)) if known else None)
     return found
 
 
 def uses(task, real):
     """그 작업의 workspace가 이 작업 공간의 절대 경로(또는 그 안)를 적었나."""
-    return any(p == real or p.startswith(real + os.sep) for p in paths_in(task.get("workspace", "")))
+    return any(p and (p == real or p.startswith(real + os.sep)) for p in paths_in(task.get("workspace", "")))
+
+
+def differing(real):
+    """추적 파일 가운데 작업 폴더의 바이트가 색인에 적힌 것과 다른 것의 수. 읽지 못하면 None.
+    git status는 clean 필터·ident 같은 변환을 거친 뒤에 견주므로 변환이 지우는 수정을 보여 주지 않는다. 여기서는 거치지 않는다."""
+    code, out, _ = git(real, "ls-files", "-s", "-z", raw=True)
+    if code != 0:
+        return None
+    count = 0
+    for row in out.split(b"\0")[:-1]:
+        (mode, oid, _), path = row.split(b"\t", 1)[0].split(b" "), os.path.join(os.fsencode(real), row.split(b"\t", 1)[1])
+        blob = (hashlib.sha1 if len(oid) == 40 else hashlib.sha256)()
+        try:
+            if mode == b"120000":
+                target = os.readlink(path)
+                blob.update(b"blob %d\0" % len(target) + target)
+            elif mode in (b"100644", b"100755") and not os.path.islink(path):
+                with open(path, "rb") as f:
+                    blob.update(b"blob %d\0" % os.fstat(f.fileno()).st_size)
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        blob.update(chunk)
+        except OSError:
+            pass
+        count += blob.hexdigest().encode() != oid   # 하위 모듈이나 읽지 못한 파일도 다른 것으로 센다
+    return count
 
 
 def valid_prs(rows, repo, state, branch):
@@ -208,18 +245,19 @@ def origin_repo(main):
 class Judge:
     """작업 공간 하나를 볼 때마다 작업·켠 값·프로세스·원격을 새로 읽는다. 앞 후보를 지우는 동안 바뀐 것을 놓치지 않는다."""
 
-    def __init__(self, home):
-        self.home, self.root = home, home / "worktrees"
+    def __init__(self, home, only=None):
+        self.home, self.root, self.only = home, home / "worktrees", only   # only: --task로 고른 작업. 판정할 때마다 주인인지 다시 본다
 
     def tasks(self):
-        """(작업들, 어느 작업 공간을 쓰는지 모르는 작업 id들). 모르는 작업: brief가 없거나 읽지 못했거나, 닫히지 않았는데 workspace가 비었다."""
+        """(작업들, 어느 작업 공간을 쓰는지 모르는 작업 id들). 모르는 작업: brief가 없거나 읽지 못했거나, 닫히지 않았는데
+        workspace가 비었거나 거기 적힌 경로가 어디까지인지 모른다."""
         tasks, unknown = [], []
         folder = self.home / "tasks"
         for item in sorted(folder.iterdir()) if folder.is_dir() else []:
             if not item.is_dir() or item.name.startswith("."):
                 continue
             head = inbox.read_brief(inbox.read(item / "brief.md") or "")
-            if not head or not (head.get("closed") or head.get("workspace")):
+            if not head or not (head.get("closed") or (head.get("workspace") and None not in paths_in(head["workspace"]))):
                 unknown.append(item.name)
             else:
                 tasks.append({"id": item.name, **head})
@@ -232,11 +270,12 @@ class Judge:
 
     def local(self, name):
         """네트워크 없이 볼 수 있는 조건. 지우기 바로 앞에 한 번 더 부른다. ok가 아니면 why에 까닭이 있다.
-        HEAD와 브랜치는 맨 끝에 읽는다. 그 뒤에 생긴 커밋만 이 확인을 빠져나간다."""
+        HEAD와 브랜치는 맨 끝에 읽는다. 그 뒤에 생긴 커밋만 이 확인을 빠져나간다.
+        past는 지우면 함께 사라지는 기록(HEAD와 브랜치의 reflog, ORIG_HEAD)에 적힌 커밋들이고, origin에 있는지는 look이 본다."""
         path = self.root / name
         real = os.path.join(os.path.realpath(self.home), "worktrees", name)
         v = {"name": name, "path": real, "tasks": [], "project": "?", "ok": False, "on": False, "since": "", "notes": [],
-             "branch": "", "head": "", "main": "", "pr": None, "left": "", "basis": ""}
+             "branch": "", "head": "", "past": [], "main": "", "pr": None, "left": "", "basis": ""}
 
         def no(why):
             v["ok"], v["why"] = False, why
@@ -250,7 +289,9 @@ class Judge:
         v["project"] = inbox.short(owners[0].get("project"), 40) if owners else "?"
         if unknown:
             return no(f"어느 작업 공간을 쓰는지 모르는 작업이 있음({', '.join(unknown[:5])}): brief가 없거나 읽지 못했거나, "
-                      "닫히지 않았는데 workspace가 비었다. 아무것도 지우지 않는다")
+                      "닫히지 않았는데 workspace가 비었거나 경로를 읽어 내지 못했다. 아무것도 지우지 않는다")
+        if self.only and self.only not in v["tasks"]:
+            return no(f"작업 {self.only}이(가) 이 작업 공간을 쓰지 않음")
         seen = re.compile(r"worktrees/" + re.escape(name) + r"(?![A-Za-z0-9_-])", re.I)
         loose = [t["id"] for t in tasks if not t.get("closed") and t not in owners and seen.search(t.get("workspace", ""))]
         if loose:
@@ -267,6 +308,8 @@ class Judge:
         if parts[1] == parts[2]:
             return no("worktree가 아니라 저장소 자체임. 체크아웃은 건드리지 않는다")
         rule = read_rules(self.home)[0].get(parts[2])
+        if rule and not is_branch(real, rule["base"]):   # 옛 판이 적은 값(origin/…, 철자가 다른 이름)이나 없어진 브랜치로는 기준 브랜치를 지키지 못한다
+            return no(f"켠 값의 기준 브랜치 {rule['base']}이(가) 지금 그 저장소의 로컬 브랜치 이름과 같지 않음. 꺼진 것으로 본다. 다시 켠다")
         v["on"], v["since"] = bool(rule), (rule or {}).get("since", "")
         code, out, _ = git(real, "worktree", "list", "--porcelain")
         v["main"] = out.splitlines()[0][len("worktree "):] if code == 0 and out.startswith("worktree ") else ""
@@ -292,12 +335,15 @@ class Judge:
         if code != 0 or hidden:
             return no(f"git status가 보지 않는 표시(assume-unchanged·skip-worktree)가 붙은 파일이 있음({len(hidden)}개)" if code == 0
                       else "파일 표시를 읽지 못함")
-        code, files, _ = run(["git", "-C", real, "ls-files", "-z"], strip=False)
-        code2, attrs, _ = run(["git", "-C", real, "check-attr", "--stdin", "-z", "filter"], stdin=files, strip=False) if code == 0 else (1, "", "")
-        values = attrs.split("\0")[2::3]
-        if code2 != 0 or len(values) != files.count("\0") or any(value != "unspecified" for value in values):
-            return no("clean 필터가 걸린 추적 파일이 있음. git status가 그 파일의 수정을 다 보여 주지 않는다" if code2 == 0
-                      else "파일 속성을 읽지 못함")
+        changed = differing(real)
+        if changed != 0:
+            return no(f"색인과 바이트가 다른 추적 파일이 있음({changed}개). clean 필터·ident 같은 변환이 git status에서 가린 수정일 수 있다"
+                      if changed else "추적 파일을 색인과 견주지 못함")
+        code, log, _ = git(real, "reflog", "show", "--format=%H", "HEAD")   # 이 worktree의 HEAD가 거쳐 온 커밋들
+        code2, orig, _ = git(real, "rev-parse", "-q", "--verify", "ORIG_HEAD^{commit}")
+        v["past"] = sorted({*log.split(), *orig.split()})
+        if code != 0 or code2 not in (0, 1) or not all(OID.fullmatch(oid) for oid in v["past"]):
+            return no("HEAD 기록(reflog)이나 ORIG_HEAD를 읽지 못함")
         code, v["head"], _ = git(real, "rev-parse", "--verify", "HEAD^{commit}")
         if code != 0 or not OID.fullmatch(v["head"]):
             return no("HEAD 커밋을 읽지 못함")
@@ -307,6 +353,12 @@ class Judge:
         v["branch"] = branch = ref[len("refs/heads/"):]
         if branch and not branch.startswith(PREFIX):
             return no(f"브랜치 {branch}은(는) {PREFIX}로 시작하지 않음")
+        if branch and not is_branch(real, branch):
+            return no(f"HEAD에 적힌 브랜치 이름 {branch}이(가) 저장소에 있는 이름과 철자가 다름")
+        code, log, _ = git(real, "reflog", "show", "--format=%H", "refs/heads/" + branch) if branch else (0, "", "")
+        v["past"] = sorted({*v["past"], *log.split()})   # 브랜치를 지우면 그 브랜치의 기록도 사라진다
+        if code != 0 or not all(OID.fullmatch(oid) for oid in v["past"]):
+            return no("브랜치 기록(reflog)을 읽지 못함")
         if rule and branch == rule["base"]:
             return no(f"브랜치 {branch}은(는) 기준 브랜치임")
         v["ok"] = True
@@ -379,11 +431,17 @@ class Judge:
             if not any(heads.get(b) and (heads[b] == head or git(real, "merge-base", "--is-ancestor", head, heads[b])[0] == 0) for b in kept):
                 return no("머지된 PR이 없는데 지금 origin의 어느 브랜치에도 없는 커밋이 있음")
             basis = f"PR 없이 닫힌 작업, 커밋 {head}이(가) origin에 있음"
+        safe = {*heads.values(), *([pr["headRefOid"]] if pr else [])}   # origin의 브랜치들과 머지된 PR head. 이 저장소에 없는 것은 빼고 견준다
+        code, out, _ = git(real, "rev-list", "--ignore-missing", "-n", "1", "--stdin",
+                           stdin="".join(f"{oid}\n" for oid in first["past"]) + "".join(f"^{oid}\n" for oid in sorted(safe)))
+        if code != 0 or out:
+            return no("이 worktree나 브랜치의 기록(reflog)이나 ORIG_HEAD에만 남은 커밋이 있음. origin이나 머지된 PR에 없고 함께 사라진다"
+                      if code == 0 else "기록(reflog)의 커밋이 origin에 있는지 견주지 못함")
         if branch in heads:
             left = branch
             notes.append(f"원격 브랜치 origin/{branch}은(는) 지우지 않음(물어야 함)")
         v = self.local(name)   # 원격을 읽는 동안 달라진 것이 없는지 맨 끝에 다시 본다
-        if v["ok"] and any(v[k] != first[k] for k in ("path", "main", "head", "branch")):
+        if v["ok"] and any(v[k] != first[k] for k in ("path", "main", "head", "branch", "past")):
             v["ok"], v["why"] = False, "판정하는 동안 HEAD나 브랜치가 바뀜"
         if v["ok"]:
             v.update(notes=notes, basis=basis, left=left, pr=pr)
@@ -426,7 +484,7 @@ def line_of(v):
 
 
 def sweep(args, home, when):
-    judge = Judge(home)
+    judge = Judge(home, args.task)
     if judge.root.is_symlink():
         print(f"cleanup.py: {judge.root}이(가) 링크다. 그 아래는 아무것도 보지 않는다", file=sys.stderr)
         return 2
@@ -441,7 +499,7 @@ def sweep(args, home, when):
     if warn:
         print(f"경고: {warn}")
     groups = {"정리함": [], "멈춤": [], "물어야 함": [], "미룸": [], "정리 가능": [], "건너뜀": []}
-    left = []
+    left, unlogged = [], False
     for name in names:
         v = judge.look(name)
         if not v["ok"]:
@@ -450,15 +508,22 @@ def sweep(args, home, when):
             groups["정리 가능"].append(line_of(v))
         elif not v["on"]:
             groups["물어야 함"].append(line_of(v))
+        elif unlogged:
+            groups["미룸"].append(line_of(v) + " · 앞의 기록을 남기지 못해 더 지우지 않음")
         elif len(groups["정리함"]) + len(groups["멈춤"]) >= args.max:
             groups["미룸"].append(line_of(v) + f" · 이번에는 --max {args.max}까지만 지움. 다시 돌리면 지운다")
         else:
             log = []
             done, stuck = remove(judge, v, log.append)
-            note(home, f"- {when} {v['project']}/{', '.join(v['tasks'])} 자동 정리(delete) | 규칙: {v['since']} | "
-                       f"대상: worktree {v['path']}" + (f" · 브랜치 {v['branch']}" if v["branch"] else "") +
-                       f" | 근거: {v['basis']} · 로컬 head {v['head']} | 결과: {' · '.join(done) or '지운 것 없음'}"
-                       + (f" · 멈춤: {stuck}" if stuck else "") + (f" · 원격 브랜치 origin/{v['left']}은 남김" if v["left"] else ""))
+            line = (f"- {when} {v['project']}/{', '.join(v['tasks'])} 자동 정리(delete) | 규칙: {v['since']} | "
+                    f"대상: worktree {v['path']}" + (f" · 브랜치 {v['branch']}" if v["branch"] else "") +
+                    f" | 근거: {v['basis']} · 로컬 head {v['head']} | 결과: {' · '.join(done) or '지운 것 없음'}"
+                    + (f" · 멈춤: {stuck}" if stuck else "") + (f" · 원격 브랜치 origin/{v['left']}은 남김" if v["left"] else ""))
+            try:
+                note(home, line)
+            except OSError as error:   # 이미 지운 뒤다. 무엇을 했는지 여기라도 남기고, 남은 것은 지우지 않는다
+                unlogged = True
+                print(f"cleanup.py: decisions.md에 적지 못함({error}). 적으려던 줄: {line}", file=sys.stderr)
             groups["멈춤" if stuck else "정리함"].append("\n".join([line_of(v) + (f" · 멈춤: {stuck}" if stuck else "")] + log))
             left += [v["left"]] * bool(v["left"] and not stuck)
     for title, rows in groups.items():
@@ -470,7 +535,7 @@ def sweep(args, home, when):
         print(f"정리함 {count['정리함']}개 · 멈춤 {count['멈춤']}개 · 물어야 함 {count['물어야 함']}개 · "
               + (f"미룸 {count['미룸']}개 · " if count["미룸"] else "") + f"건너뜀 {count['건너뜀']}개"
               + (f" · 남은 원격 브랜치 {len(left)}개(물어야 함)" if left else ""))
-        return 1 if count["멈춤"] else 0
+        return 1 if count["멈춤"] or unlogged else 0
     on = sum("묻지 않고: 켜짐" in row for row in groups["정리 가능"])
     print(f"정리 가능 {count['정리 가능']}개(묻지 않고 {on}개, 물어야 함 {count['정리 가능'] - on}개) · 건너뜀 {count['건너뜀']}개 · "
           "dry-run이라 아무것도 지우지 않았다")
