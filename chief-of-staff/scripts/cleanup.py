@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -45,7 +46,9 @@ OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ORIGIN = re.compile(r"(?:https://(?P<h1>[A-Za-z0-9.-]+)/|ssh://git@(?P<h2>[A-Za-z0-9.-]+)/|git@(?P<h3>[A-Za-z0-9.-]+):)"
                     r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?")
 PATH = re.compile(r"""(?<![^\s(\[])(?:([`'"])(~?/.*?)\1|(~?/[^\s()\[\]`'",·]*)(\S*)|[`'"]~?/)""")   # 따옴표 안 | 맨 경로와 붙은 글자 | 닫히지 않은 따옴표
-BUSY = ("rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")   # 진행 중인 git 작업
+# worktree 전용 git 폴더에 평소에 있는 것. 그 밖의 폴더와 대문자로 시작하는 이름(MERGE_HEAD, BISECT_LOG, NOTES_MERGE_WORKTREE처럼 git이
+# 진행 중인 작업을 적어 두는 곳), 잠금 파일이 있으면 무엇인지 따지지 않고 보류한다. 남의 도구가 둔 소문자 파일은 막지 않는다
+USUAL = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "index", "gitdir", "commondir", "logs", "refs"}
 ELSEWHERE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
              "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE")   # 다른 저장소나 다른 색인을 보게 만드는 환경 변수
 
@@ -180,6 +183,19 @@ def busy_dirs():
     return proc_dirs(proc) if (proc / "self" / "cwd").exists() else lsof_dirs()
 
 
+def logged(path):
+    """reflog 파일 하나에 적힌 커밋들. 줄마다 이전 값과 새 값을 다 읽는다(오래된 줄이 만료되면 그 커밋은 남은 줄의 이전 값에만 있다).
+    파일이 없으면 빈 집합, 읽지 못하거나 틀이 다르면 None."""
+    try:
+        rows = [line.split(" ", 2)[:2] for line in Path(path).read_text("utf-8", "replace").splitlines()]
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    oids = {oid for row in rows for oid in row}
+    return {oid for oid in oids if oid.strip("0")} if all(len(row) == 2 for row in rows) and all(map(OID.fullmatch, oids)) else None
+
+
 def paths_in(text):
     """글에 적힌 절대 경로들(~ 포함)을 실제 경로로 바꿔 돌려준다. `..`과 링크가 풀린다. 어디까지가 경로인지 모르는 것은 None이다.
     따옴표로 감싼 경로는 닫는 따옴표까지(공백 포함)다. 감싸지 않은 경로는 공백에서 끝나고, 바로 뒤에 닫는 괄호·쉼표 말고
@@ -196,17 +212,36 @@ def uses(task, real):
     return any(p and (p == real or p.startswith(real + os.sep)) for p in paths_in(task.get("workspace", "")))
 
 
+def vague(text, root):
+    """열린 작업의 workspace가 어느 작업 공간인지 알 수 없게 적혔나: 어디까지인지 모르는 경로가 있거나,
+    worktrees를 말하는데 그 아래의 절대 경로로 읽히는 것이 하나도 없다(상대 경로, 철자가 다른 경로)."""
+    paths = paths_in(text)
+    return None in paths or (re.search("worktrees", text, re.I) and not any(p.startswith(root + os.sep) for p in paths))
+
+
 def differing(real):
     """추적 파일 가운데 작업 폴더의 바이트가 색인에 적힌 것과 다른 것의 수. 읽지 못하면 None.
     git status는 clean 필터·ident 같은 변환을 거친 뒤에 견주므로 변환이 지우는 수정을 보여 주지 않는다. 여기서는 거치지 않는다."""
     code, out, _ = git(real, "ls-files", "-s", "-z", raw=True)
     if code != 0:
         return None
-    count = 0
+    count, seen = 0, {}
+
+    def spelled(folder, name):
+        """그 폴더에 그 철자 그대로의 이름이 있나. 대소문자를 가리지 않는 파일 시스템에서는 철자만 바꾼 이름도 열린다."""
+        if folder not in seen:
+            seen[folder] = {unicodedata.normalize("NFC", os.fsdecode(n)) for n in os.listdir(folder)}
+        return unicodedata.normalize("NFC", os.fsdecode(name)) in seen[folder]
+
     for row in out.split(b"\0")[:-1]:
         (mode, oid, _), path = row.split(b"\t", 1)[0].split(b" "), os.path.join(os.fsencode(real), row.split(b"\t", 1)[1])
         blob = (hashlib.sha1 if len(oid) == 40 else hashlib.sha256)()
         try:
+            folder = os.fsencode(real)
+            for name in row.split(b"\t", 1)[1].split(b"/"):
+                if not spelled(folder, name):
+                    raise FileNotFoundError(name)
+                folder = os.path.join(folder, name)
             if mode == b"120000":
                 target = os.readlink(path)
                 blob.update(b"blob %d\0" % len(target) + target)
@@ -250,17 +285,18 @@ class Judge:
 
     def tasks(self):
         """(작업들, 어느 작업 공간을 쓰는지 모르는 작업 id들). 모르는 작업: brief가 없거나 읽지 못했거나, 닫히지 않았는데
-        workspace가 비었거나 거기 적힌 경로가 어디까지인지 모른다."""
+        workspace가 비었거나 거기 적힌 경로가 어느 작업 공간인지 알 수 없다(vague). 폴더 이름이 작업 id다."""
+        root = os.path.join(os.path.realpath(self.home), "worktrees")
         tasks, unknown = [], []
         folder = self.home / "tasks"
         for item in sorted(folder.iterdir()) if folder.is_dir() else []:
             if not item.is_dir() or item.name.startswith("."):
                 continue
             head = inbox.read_brief(inbox.read(item / "brief.md") or "")
-            if not head or not (head.get("closed") or (head.get("workspace") and None not in paths_in(head["workspace"]))):
+            if not head or not (head.get("closed") or (head.get("workspace") and not vague(head["workspace"], root))):
                 unknown.append(item.name)
             else:
-                tasks.append({"id": item.name, **head})
+                tasks.append({**head, "id": item.name})
         return tasks, unknown
 
     def owners(self, name):
@@ -321,9 +357,16 @@ class Judge:
         inside = sorted(pid for pid, cwd in busy.items() if (os.path.realpath(cwd) + os.sep).startswith(real + os.sep))
         if inside:
             return no(f"이 폴더에서 도는 프로세스가 있음(pid {', '.join(inside[:5])}). 세션을 먼저 닫는다")
-        doing = [name for name in BUSY if os.path.lexists(os.path.join(parts[1], name))]
+        try:
+            doing = sorted(n for n in os.listdir(parts[1]) if n not in USUAL and (
+                n[:1].isupper() or n.endswith(".lock") or os.path.isdir(os.path.join(parts[1], n))))
+        except OSError:
+            return no("worktree 전용 git 폴더를 읽지 못함")
         if doing:
-            return no(f"진행 중인 git 작업이 있음({', '.join(doing)})")
+            return no(f"진행 중인 git 작업이 있음({', '.join(doing[:5])}). worktree 전용 git 폴더에 평소에 없는 것이 있다")
+        code, kind, _ = git(real, "config", "--get", "extensions.refStorage")
+        if code not in (0, 1) or (code == 0 and kind != "files"):
+            return no("참조를 파일로 두지 않는 저장소라 기록(reflog)을 읽지 못함")
         code, out, _ = git(real, "for-each-ref", "--format=%(refname)", "refs/worktree", "refs/bisect", "refs/rewritten")
         if code != 0 or out:
             return no(f"이 worktree에만 있는 참조가 있음({inbox.short(out, 60)})" if code == 0 else "worktree의 참조를 읽지 못함")
@@ -339,11 +382,11 @@ class Judge:
         if changed != 0:
             return no(f"색인과 바이트가 다른 추적 파일이 있음({changed}개). clean 필터·ident 같은 변환이 git status에서 가린 수정일 수 있다"
                       if changed else "추적 파일을 색인과 견주지 못함")
-        code, log, _ = git(real, "reflog", "show", "--format=%H", "HEAD")   # 이 worktree의 HEAD가 거쳐 온 커밋들
-        code2, orig, _ = git(real, "rev-parse", "-q", "--verify", "ORIG_HEAD^{commit}")
-        v["past"] = sorted({*log.split(), *orig.split()})
-        if code != 0 or code2 not in (0, 1) or not all(OID.fullmatch(oid) for oid in v["past"]):
+        log = logged(os.path.join(parts[1], "logs", "HEAD"))   # 이 worktree의 HEAD가 거쳐 온 커밋들
+        code, orig, _ = git(real, "rev-parse", "-q", "--verify", "ORIG_HEAD^{commit}")
+        if log is None or code not in (0, 1) or not all(map(OID.fullmatch, orig.split())):
             return no("HEAD 기록(reflog)이나 ORIG_HEAD를 읽지 못함")
+        v["past"] = sorted({*log, *orig.split()})
         code, v["head"], _ = git(real, "rev-parse", "--verify", "HEAD^{commit}")
         if code != 0 or not OID.fullmatch(v["head"]):
             return no("HEAD 커밋을 읽지 못함")
@@ -355,10 +398,10 @@ class Judge:
             return no(f"브랜치 {branch}은(는) {PREFIX}로 시작하지 않음")
         if branch and not is_branch(real, branch):
             return no(f"HEAD에 적힌 브랜치 이름 {branch}이(가) 저장소에 있는 이름과 철자가 다름")
-        code, log, _ = git(real, "reflog", "show", "--format=%H", "refs/heads/" + branch) if branch else (0, "", "")
-        v["past"] = sorted({*v["past"], *log.split()})   # 브랜치를 지우면 그 브랜치의 기록도 사라진다
-        if code != 0 or not all(OID.fullmatch(oid) for oid in v["past"]):
+        log = logged(os.path.join(parts[2], "logs", "refs", "heads", branch)) if branch else set()
+        if log is None:
             return no("브랜치 기록(reflog)을 읽지 못함")
+        v["past"] = sorted({*v["past"], *log})   # 브랜치를 지우면 그 브랜치의 기록도 사라진다
         if rule and branch == rule["base"]:
             return no(f"브랜치 {branch}은(는) 기준 브랜치임")
         v["ok"] = True
