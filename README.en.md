@@ -18,6 +18,7 @@ Claude Code plugin: `/plugin marketplace add jha0313/skills_repo` → `/plugin i
 | Delegate | [chief-of-staff](chief-of-staff/README.md) | One session runs many projects and shows you the three things to look at now. Usage compares status-line snapshots with the local cache and rejects local values older than 60 minutes. Flags done without command receipts, proposes cross-provider reviews for high ship tasks, and warns above 20 lesson entries. Project managers get one summary row while items needing attention stay visible. For repositories you switch on, worktrees and local branches of closed tasks are cleaned up without asking when every safety check passes (off by default; remote branches are still asked about) |
 | Delegate | [workflow-orchestrator](workflow-orchestrator/README.md) | Runs one task end to end through delegated research, planning, building, verification and review |
 | Verify | [codex-review](codex-review/README.md) | Sends a review to another vendor's model and acts only on findings that were confirmed |
+| Verify | [pr-review-lite](pr-review-lite/README.md) | Lists GitHub PRs by risk and shows the review verdict alongside CI for the current commit |
 | Verify | [skill-evaluator](skill-evaluator/README.md) | Runs a skill in isolated sessions and grades each case with evidence |
 | Verify | [eval-writer](eval-writer/README.md) | Writes the evaluation criteria first |
 | Verify | [skills-lint](skills-lint/README.md) | Finds spec violations, overlaps and broken links in installed skills |

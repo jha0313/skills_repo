@@ -1,0 +1,17 @@
+{
+  "intent": "키보드로 결제 버튼에 이동했을 때 현재 포커스를 쉽게 찾도록 테두리를 추가합니다.",
+  "architecture": "브라우저의 checkout-button 스타일에만 적용됩니다. 폼 제출 경로와 서버의 결제 판정은 그대로입니다.",
+  "assessments": {
+    "intent": {"grade": "green", "reason_ko": "설명대로 키보드 포커스를 표시해요.", "reason_en": "Adds the described keyboard focus ring."},
+    "architecture": {"grade": "green", "reason_ko": "기존 버튼 스타일 안에서 바뀌어요.", "reason_en": "Fits the existing button styles."},
+    "tests": {"grade": "orange", "reason_ko": "Tab 이동 확인이 필요해요.", "reason_en": "Verify keyboard focus with Tab."}
+  },
+  "comments": [
+    {
+      "path": "static/checkout.css",
+      "line": 16,
+      "severity": "minor",
+      "body": "확인 제안 · 키보드 Tab으로 버튼에 이동한 뒤 외곽선이 버튼과 주변 배경에서 모두 선명하게 보이는지 확인해 주세요."
+    }
+  ]
+}
