@@ -98,6 +98,16 @@ python3 -I chief-of-staff/scripts/cleanup.py --apply        # 켠 저장소의 �
 
 닫힌 작업의 worktree와 로컬 `chief/` 브랜치가 쌓이지 않게, 조건이 모두 맞는 것은 묻지 않고 정리한다. **기본은 꺼짐**이고 사용자가 켠 저장소에서만 한다. 꺼져 있으면 예전처럼 매번 묻는다. 조건은 스크립트가 본다: 상태 폴더의 `worktrees/` 바로 아래, 그 경로를 쓰는 작업이 모두 닫힘, 변경과 추적하지 않는 파일·진행 중인 git 작업·그 worktree에만 있는 참조 없음, 추적 파일의 바이트가 색인과 같음(필터가 가린 수정까지 본다), 그 worktree와 브랜치의 기록(reflog)·`ORIG_HEAD`에만 남은 커밋 없음, 그 폴더에서 도는 프로세스 없음, 열린 PR 없음, 로컬 head가 머지된 PR의 head와 같거나 그 조상이고 그 head가 `origin`의 PR 참조와 같음(PR이 없으면 커밋이 지금 `origin`에 있음). brief가 없는 작업 폴더처럼 어느 작업 공간을 쓰는지 모르는 작업이 있으면 아무것도 지우지 않는다. 로컬 브랜치는 판정한 커밋에 그대로 있을 때만 지워지는 명령으로 지운다. **원격 브랜치는 지우지 않고** 남았다고만 알린다(밖으로 나가는 명령이 없다). `--force`는 쓰지 않고, 작업 기록(`tasks/<id>/`)은 지우지 않으며, 지운 것마다 `decisions.md`에 한 줄이 남는다. 원격 브랜치와 세션 닫기는 계속 묻는다. `on`은 사용자의 말을 확인하지 못하고 그대로 적으니, 상태 폴더에 쓸 수 있는 누구나 켤 수 있다는 점을 알고 쓴다. 자세한 조건과 한계는 [치우기](references/dispatch.md#치우기)에 있다.
 
+## 요청 기록
+
+```bash
+python3 -I chief-of-staff/scripts/request_log.py ingest --transcript <세션 기록 jsonl 또는 폴더> --decisions ~/.chief-of-staff/decisions.md
+python3 -I chief-of-staff/scripts/request_log.py sync      # 닫힌 작업의 요청은 done, 오래된 done은 보관 파일로
+python3 -I chief-of-staff/scripts/request_log.py check     # 작업에 잇지 않은 열린 요청(누락 의심)
+```
+
+보낸 요청이 빠지는 일을 줄이려고, 비서실장 세션에 사람이 친 메시지와 `decisions.md`의 원문을 상태 폴더의 `requests.json`에 모은다. 같은 글은 하나로 세고, 프로젝트별로 묶고, 닫힌 작업에 이은 요청은 done으로 바꾸고, done이 된 지 3일이 지나면 보관 파일로 옮긴다. 보는 파일 `requests.md`는 스크립트가 매번 다시 만든다(손으로 고친 것은 덮어쓴다). 키·토큰처럼 보이는 문자열은 `[가림]`으로 바꿔 적는다. 요청 원문이 평문으로 쌓이므로 상태 폴더 밖으로 내보내지 않는다. 규칙은 [requests.md](references/requests.md)에 있다.
+
 ## 어느 모델로 보내나
 
 ```bash
