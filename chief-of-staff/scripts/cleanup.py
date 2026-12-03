@@ -120,20 +120,16 @@ def switch(args, home, when):
 
 
 def proc_dirs(proc):
-    """Linux: {pid: 현재 폴더}. 내 프로세스의 것을 읽지 못하면 None. 다른 사용자의 프로세스는 보지 못한다."""
+    """Linux: {pid: 현재 폴더}. 뜻밖의 오류가 나면 None. 볼 권한이 없는 프로세스는 lsof처럼 빠진다."""
     found = {}
     for entry in proc.iterdir():
         if entry.name.isdigit():
             try:
                 found[entry.name] = os.readlink(entry / "cwd")
-            except (FileNotFoundError, ProcessLookupError):
-                pass                                   # 그새 끝난 프로세스
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass   # 그새 끝났거나, 다른 사용자·권한이 다른 프로세스라 커널이 보여 주지 않는다
             except OSError:
-                try:
-                    if entry.stat().st_uid == os.getuid():
-                        return None
-                except OSError:
-                    pass
+                return None
     return found or None
 
 

@@ -2625,7 +2625,13 @@ class Cleanup(Base):
         with mock.patch.object(cleanup, "run", return_value=(0, "p12\nfcwd\nn/tmp/x", "")):
             self.assertEqual(cleanup.lsof_dirs(), {"12": "/tmp/x"})
         proc = self.aux / "proc"
-        (proc / "7").mkdir(parents=True)   # 내 프로세스인데 현재 폴더를 읽지 못함(cwd가 링크가 아님)
+        (proc / "5").mkdir(parents=True)
+        (proc / "5/cwd").symlink_to("/tmp/x")
+        (proc / "6").mkdir()               # 볼 권한이 없는 프로세스는 빠진다(커널이 보여 주지 않는 것은 lsof에도 없다)
+        (proc / "6").chmod(0)
+        self.addCleanup((proc / "6").chmod, 0o700)
+        self.assertEqual(cleanup.proc_dirs(proc), {"5": "/tmp/x"})
+        (proc / "7").mkdir()               # 뜻밖의 오류(cwd가 링크가 아님)는 모르는 것이다
         (proc / "7/cwd").write_text("")
         self.assertIsNone(cleanup.proc_dirs(proc))
 
