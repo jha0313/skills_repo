@@ -16,6 +16,7 @@ import core
 import evaluate
 from discovery import discover, snapshot_hash
 from reporting import write_reports
+from test_prompt_data import decode_records
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -219,6 +220,123 @@ class EvaluatorTests(unittest.TestCase):
                 "cases/TC-001/metadata.json",
                 "cases/TC-001/artifacts.json",
             },
+        )
+
+    def test_judge_prompt_preserves_evidence_verdicts_and_round_prefix(self):
+        from unittest.mock import patch
+
+        core.write_json(
+            self.root / "cases/TC-001/artifacts.json", self.execution["artifacts"]
+        )
+        before_hashes = {
+            p.name: p.read_bytes() for p in (self.root / "cases/TC-001").iterdir()
+        }
+        for binary in (False, True):
+            case = core.read_data(
+                FIXTURES / ("basic-binary.yaml" if binary else "basic.yaml")
+            )["test_cases"][0]
+            manifest = {
+                "options": {
+                    "mode": "basic",
+                    "binary": binary,
+                    "judge_model": None,
+                    "judge_timeout": 300,
+                }
+            }
+            for score in [0, 1] if binary else [1, 5]:
+                judgment = self.judgment(binary, score)
+                expected = core.grade_case(
+                    case, self.execution, [judgment], binary, "basic"
+                )
+                prompts = []
+                with patch.object(
+                    evaluate,
+                    "agent_json",
+                    return_value=({"judgments": [judgment]}, {"cost_usd": None}),
+                ) as agent:
+                    for round_no in (1, 2, 3):
+                        indexed, _ = evaluate.judge_batch(
+                            self.root, [case], manifest, 0, round_no
+                        )
+                        prompt = agent.call_args.args[0]
+                        prompts.append(prompt)
+                        payload = prompt.split("\n평가 데이터:\n", 1)[1].rsplit(
+                            "\n현재 ", 1
+                        )[0]
+                        restored = (
+                            json.loads(payload)
+                            if payload.startswith("[")
+                            else [
+                                {"case": data, "evidence": files}
+                                for _, data, files in decode_records(
+                                    payload.split("\n", 1)[1]
+                                )
+                            ]
+                        )
+                        self.assertEqual(
+                            restored,
+                            [
+                                {
+                                    "case": case,
+                                    "evidence": evaluate.evidence_packet(
+                                        self.root, case
+                                    ),
+                                }
+                            ],
+                        )
+                        actual = core.grade_case(
+                            case, self.execution, [indexed[case["id"]]], binary, "basic"
+                        )
+                        self.assertEqual(actual, expected)
+                        self.assertEqual(indexed[case["id"]], judgment)
+                self.assertEqual(
+                    prompts[0][: -len("1라운드입니다.")],
+                    prompts[1][: -len("2라운드입니다.")],
+                )
+                self.assertEqual(
+                    prompts[1][: -len("2라운드입니다.")],
+                    prompts[2][: -len("3라운드입니다.")],
+                )
+        self.assertEqual(
+            before_hashes,
+            {p.name: p.read_bytes() for p in (self.root / "cases/TC-001").iterdir()},
+        )
+
+    def test_author_prompt_preserves_complete_source_and_criteria(self):
+        from unittest.mock import patch
+
+        criteria = core.read_data(FIXTURES / "basic.yaml")
+        behavior = criteria.pop("analysis")
+        analysis = discover(str(FIXTURES / "observatory-greeting"))
+        options = {
+            "mode": "basic",
+            "binary": False,
+            "judge_model": None,
+            "judge_timeout": 300,
+        }
+        with patch.object(
+            evaluate,
+            "agent_json",
+            return_value=(
+                {"analysis": behavior, "criteria": criteria},
+                {"cost_usd": None},
+            ),
+        ) as agent:
+            actual_behavior, actual_criteria, _ = evaluate.author(
+                analysis, options, self.root / "author"
+            )
+        prompt = agent.call_args.args[0]
+        payload = prompt.split("대상 소스(", 1)[1].split("\n", 1)[1]
+        if payload.startswith("{"):
+            restored = json.loads(payload)
+        else:
+            label, data, files = decode_records(payload.split("\n", 1)[1])[0]
+            self.assertEqual(label, "SOURCE")
+            restored = {**data, "contents": files}
+        self.assertEqual(restored, analysis)
+        self.assertEqual(actual_behavior, behavior)
+        self.assertEqual(
+            actual_criteria, core.validate_criteria(criteria, "basic", False)
         )
 
     def test_judge_rounds_checkpoint_valid_rounds_and_retry_once(self):
