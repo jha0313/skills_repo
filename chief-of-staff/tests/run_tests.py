@@ -2214,6 +2214,122 @@ content:"red #abc"; background-image:url("data:image/svg+xml,<svg fill='red'/>" 
         self.assertIn("boolean", result.stderr)
 
 
+
+class ArtifactVisual(Base):
+    """글 밀도 검사: 테마 설정의 visual 키가 있을 때만. 섹션마다 문단·문장·시각 요소·글자 수를 센다."""
+    cli = ArtifactDecisions.cli
+    injected = ArtifactDecisions.injected
+    hook = ArtifactDecisions.hook
+    theme = ArtifactThemes.theme
+    SVG = '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'
+
+    def visual(self, value=None):
+        if not hasattr(self, "config"):
+            self.theme()
+        data = json.loads(self.config.read_text())
+        data["visual"] = {"max_paragraph_sentences": 2, "max_paragraphs_per_section": 1,
+                          "require_visual_per_section": True, "max_text_chars_per_visual": 600} if value is None else value
+        self.config.write_text(json.dumps(data))
+        self.page = self.home / "visual.html"
+
+    def checked(self, body, head=""):
+        self.page.write_text('<meta name="chief:decisions" content="0">' + head + '<style>' + self.tokens + '</style>\n' + body, "utf-8")
+        return self.cli("check", self.page)
+
+    def test_absent_visual_key_keeps_dense_pages_passing(self):
+        self.theme()
+        self.page = self.home / "visual.html"
+        result = self.checked("<section><p>하나. 둘. 셋. 넷.</p><p>다섯.</p><p>여섯.</p></section>")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("글 밀도", result.stdout + result.stderr)
+
+    def test_dense_section_reports_each_reason_on_one_line(self):
+        self.visual()
+        result = self.checked('<section id="plan"><h2>계획</h2><p>하나. 둘. 셋.</p><p>넷.</p><p>다섯.</p></section>'
+                              '<section><h2>그림</h2>' + self.SVG + '<p>짧아요.</p></section>')
+        self.assertEqual(result.returncode, 1)
+        lines = [l for l in result.stderr.splitlines() if "글 밀도" in l]
+        self.assertEqual(len(lines), 1, result.stderr)
+        for part in ("#plan", "문단 3개(한도 1)", "1번째 문단 3문장(한도 2)", "시각 요소 없음", "첫 화면"):
+            self.assertIn(part, lines[0])
+        self.assertEqual(self.hook(file_path=str(self.page)).returncode, 2)
+
+    def test_folded_labels_notes_kit_and_visual_text_are_not_counted(self):
+        self.visual()
+        long = "긴 근거 문장이에요. " * 40
+        body = ('<section id="top"><p class="label">[ 요약 ]</p><p>[ Label ]</p>' + self.SVG +
+                '<p>결론 한 줄. 두 번째 줄.</p><p class="note">출처: 로그.</p>'
+                '<details><summary>근거</summary><p>' + long + '</p><p>더. 더. 더.</p><table><tr><td>x</td></tr></table></details>'
+                '<div data-visual="tile"><p>42건. 지난주보다 늘었어요. 원인은 셋.</p></div></section>')
+        result = self.checked(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # 결정 키트 섹션의 글은 세지 않는다
+        self.page = self.home / "page.html"
+        self.injected('<!doctype html><html><head><style>' + self.tokens + '</style></head><body>' + body.replace('id="top"', 'id="topic"') + '</body></html>')
+        result = self.cli("check", self.page)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_visual_kinds_and_chars_per_visual(self):
+        self.visual()
+        words = "가" * 700
+        for visual in ("<table><tr><td>1</td></tr></table>", "<canvas></canvas>", '<pre class="mermaid">graph LR; A-->B</pre>',
+                       '<div data-visual="bars"><span>3</span></div>', self.SVG):
+            with self.subTest(visual=visual):
+                self.assertEqual(self.checked("<section>" + visual + "<ul><li>짧게</li></ul></section>").returncode, 0)
+                result = self.checked("<section>" + visual + "<ul><li>" + words + "</li></ul></section>")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("글 70", result.stderr)
+                self.assertIn("시각 요소 1개(한도 600자/개)", result.stderr)
+        two = self.checked("<section>" + self.SVG + self.SVG + "<ul><li>" + words + "</li></ul></section>")
+        self.assertEqual(two.returncode, 0, two.stderr)
+        # 접힌 그림은 첫 화면 그림이 아니다
+        folded = self.checked("<section><details><summary>그림</summary>" + self.SVG + "</details><p>짧아요.</p></section>")
+        self.assertIn("시각 요소 없음", folded.stderr)
+
+    def test_first_screen_is_checked_even_without_per_section_rule(self):
+        self.visual({"require_visual_per_section": False})
+        result = self.checked("<section id=a><p>짧아요.</p></section><section id=b><p>그림 없음.</p></section>")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("#a", result.stderr)
+        self.assertIn("첫 화면", result.stderr)
+        self.assertNotIn("#b", result.stderr)
+        self.assertEqual(self.checked("<section>" + self.SVG + "</section><section><p>그림 없음.</p></section>").returncode, 0)
+
+    def test_page_without_sections_is_one_section(self):
+        self.visual()
+        result = self.checked("<h1>제목</h1><p>하나. 둘. 셋.</p>")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("본문(섹션 없음)", result.stderr)
+        self.assertEqual(self.checked("<h1>제목</h1>" + self.SVG + "<p>한 줄.</p>").returncode, 0)
+
+    def test_page_opt_out_needs_reason_and_is_announced(self):
+        self.visual()
+        dense = "<section><p>하나. 둘. 셋.</p><p>넷.</p></section>"
+        result = self.checked(dense, '<meta name="chief:visual" content="off · 카드 본문이 긴 대시보드">')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("글 밀도 검사 꺼짐: 카드 본문이 긴 대시보드", result.stdout)
+        result = self.checked(dense, '<meta name="chief:visual" content="off">')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("까닭", result.stderr)
+        # 설정이 없으면 표식은 무시하고 아무것도 찍지 않는다
+        self.config.write_text(json.dumps({"tokens_file": "tokens.css", "marker": "demo-theme:v1"}))
+        result = self.checked(dense, '<meta name="chief:visual" content="off">')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("글 밀도", result.stdout)
+
+    def test_visual_setting_is_validated(self):
+        for bad in ("on", [], {"max_paragraph_sentences": 0}, {"max_paragraph_sentences": "2"},
+                    {"require_visual_per_section": 1}, {"max_paragraphs": 1}):
+            with self.subTest(bad=bad):
+                self.visual(bad)
+                result = self.checked("<section>" + self.SVG + "</section>")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("visual", result.stderr)
+        self.visual(True)   # true = 기본 한도
+        self.assertEqual(self.checked("<section><p>하나. 둘. 셋.</p></section>").returncode, 1)
+        self.visual(False)
+        self.assertEqual(self.checked("<section><p>하나. 둘. 셋.</p></section>").returncode, 0)
+
 CLEANUP = SKILL / "scripts" / "cleanup.py"
 REPO = "example.com/acme/web"
 SSH = "git" "@" "example.com"   # ssh 주소의 앞부분. 한 덩어리로 적으면 개인 주소 검사에 걸린다

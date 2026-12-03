@@ -50,7 +50,7 @@ Python 3.11 이상과 git이 필요하다. PR 작업에는 로그인된 `gh`가 
 
 사용자 결정이 든 Artifact는 [결정 키트](references/artifact-decisions.md)로 예·아니오·메모 보내기 카드를 만들고 검사한 뒤 게시한다. 작업자는 `page.html`과 `decisions.json`을 함께 낸다. 질문별 지문과 원문 답을 남기며, 묶음 전송과 복사 대안도 제공한다.
 
-선택 설정 `~/.claude/artifact-theme.json`이 있으면 호스트의 토큰 일치를 게시 전에 검사하고 카드에도 적용한다. 파일이 없으면 기존 모양과 동작을 유지한다. [설정 형식과 한계](references/artifact-decisions.md#선택-호스트-테마)를 참고한다. 개인 브랜드 값은 스킬에 넣지 않는다.
+선택 설정 `~/.claude/artifact-theme.json`이 있으면 호스트의 토큰 일치를 게시 전에 검사하고 카드에도 적용한다. 파일이 없으면 기존 모양과 동작을 유지한다. [설정 형식과 한계](references/artifact-decisions.md#선택-호스트-테마)를 참고한다. 개인 브랜드 값은 스킬에 넣지 않는다. 같은 설정에 `visual`을 더하면 섹션마다 글 밀도(문단·문장·글자 수와 그림 유무)도 검사한다(기본 꺼짐, [모양 규칙](references/artifact-visual.md)).
 
 ```bash
 python3 -I chief-of-staff/scripts/artifact_decisions.py inject page.html \

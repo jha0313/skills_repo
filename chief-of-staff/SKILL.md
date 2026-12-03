@@ -32,7 +32,7 @@ metadata:
 - `tasks/<id>/result.md`: 작업자의 결과 블록
 - `lessons.md`: `assets/lessons.md`를 복사해 세션을 열 때 읽는다. 같은 실수가 두 번 난 뒤 한 줄씩 적고, 20줄을 넘으면 합치거나 스킬 문서로 옮긴다.
 
-틀은 `assets/`에 있다. 처음이면 폴더를 만든다고 알리고 `mkdir -p <상태>/tasks`, `chmod 700 <상태>` 뒤 틀을 복사한다. 그 자리가 git 저장소 안이거나 다른 도구의 파일이 있으면 쓰지 않고 묻는다. **사용자 결정이 든 Artifact는 [결정 키트](references/artifact-decisions.md)로 카드를 만들고 `artifact_decisions.py check`를 통과해야 게시한다.** 작업자는 `page.html`과 `decisions.json`을 함께 낸다. chief는 받은 `[결정]` 글을 질문의 지문으로 대조해 `decisions.md`에 원문 그대로 적는다(비밀값은 가림). 예·아니오는 그 카드의 질문에 대한 답일 뿐 다른 실행의 승인이 아니다. 앞의 “기계 강제 없음”에서 결정 선언 검사는 예외다: 게시 훅을 설치한 호스트에서만 이 검사를 강제한다.
+틀은 `assets/`에 있다. 처음이면 폴더를 만든다고 알리고 `mkdir -p <상태>/tasks`, `chmod 700 <상태>` 뒤 틀을 복사한다. 그 자리가 git 저장소 안이거나 다른 도구의 파일이 있으면 쓰지 않고 묻는다. **사용자 결정이 든 Artifact는 [결정 키트](references/artifact-decisions.md)로 카드를 만들고 `artifact_decisions.py check`를 통과해야 게시한다.** Artifact는 글보다 그림으로 만든다([모양 규칙](references/artifact-visual.md)). 작업자는 `page.html`과 `decisions.json`을 함께 낸다. chief는 받은 `[결정]` 글을 질문의 지문으로 대조해 `decisions.md`에 원문 그대로 적는다(비밀값은 가림). 예·아니오는 그 카드의 질문에 대한 답일 뿐 다른 실행의 승인이 아니다. 앞의 “기계 강제 없음”에서 결정 선언 검사는 예외다: 게시 훅을 설치한 호스트에서만 이 검사를 강제한다.
 
 ## 순서
 
