@@ -88,6 +88,16 @@ python3 -I chief-of-staff/tests/run_tests.py        # 임시 폴더만 쓴다
 
 `assets/lessons.md`를 상태 폴더의 `lessons.md`로 복사해 세션 시작에 읽는다. 같은 실수가 두 번 난 뒤에만 날짜와 대안을 한 줄씩 적고, 20줄을 넘으면 보고판이 합치라고 경고한다. 파일이 없으면 경고하지 않는다.
 
+## 끝난 작업 공간 정리
+
+```bash
+python3 -I chief-of-staff/scripts/cleanup.py                # 목록만(dry-run): 정리 가능과 건너뜀·까닭
+python3 -I chief-of-staff/scripts/cleanup.py on --repo <체크아웃 경로> --base <기준 브랜치> --said '<켜라는 말 전체>'
+python3 -I chief-of-staff/scripts/cleanup.py --apply        # 켠 저장소의 것만 지운다
+```
+
+닫힌 작업의 worktree와 로컬 `chief/` 브랜치가 쌓이지 않게, 조건이 모두 맞는 것은 묻지 않고 정리한다. **기본은 꺼짐**이고 사용자가 켠 저장소에서만 한다. 꺼져 있으면 예전처럼 매번 묻는다. 조건은 스크립트가 본다: 상태 폴더의 `worktrees/` 바로 아래, 그 경로를 쓰는 작업이 모두 닫힘, 변경과 추적하지 않는 파일·진행 중인 git 작업·그 worktree에만 있는 참조 없음, 추적 파일의 바이트가 색인과 같음(필터가 가린 수정까지 본다), 그 worktree와 브랜치의 기록(reflog)·`ORIG_HEAD`에만 남은 커밋 없음, 그 폴더에서 도는 프로세스 없음, 열린 PR 없음, 로컬 head가 머지된 PR의 head와 같거나 그 조상이고 그 head가 `origin`의 PR 참조와 같음(PR이 없으면 커밋이 지금 `origin`에 있음). brief가 없는 작업 폴더처럼 어느 작업 공간을 쓰는지 모르는 작업이 있으면 아무것도 지우지 않는다. 로컬 브랜치는 판정한 커밋에 그대로 있을 때만 지워지는 명령으로 지운다. **원격 브랜치는 지우지 않고** 남았다고만 알린다(밖으로 나가는 명령이 없다). `--force`는 쓰지 않고, 작업 기록(`tasks/<id>/`)은 지우지 않으며, 지운 것마다 `decisions.md`에 한 줄이 남는다. 원격 브랜치와 세션 닫기는 계속 묻는다. `on`은 사용자의 말을 확인하지 못하고 그대로 적으니, 상태 폴더에 쓸 수 있는 누구나 켤 수 있다는 점을 알고 쓴다. 자세한 조건과 한계는 [치우기](references/dispatch.md#치우기)에 있다.
+
 ## 어느 모델로 보내나
 
 ```bash
@@ -101,6 +111,7 @@ python3 -I chief-of-staff/scripts/usage.py --herdr-agent <Claude 세션> \
 
 - **강제하지 못한다.** 규칙을 적은 지침이다. 에이전트가 어기면 막을 훅이 없고, 승인 기록은 잘못 적용하는 실수를 줄일 뿐 위조를 막지 못한다. 호스트의 권한 확인과 브랜치 보호를 켜 두고 쓴다.
 - 작업자를 지켜보거나 알림을 보내지 않는다. 죽은 작업자는 다음에 보고판을 볼 때 확인한다.
+- 작업 공간 정리(`cleanup.py`)는 `gh`로 PR을 읽을 수 있고 `origin` 주소가 호스트/소유자/저장소 하나를 가리키는 저장소만 다룬다. 원격 브랜치, worktree가 이미 없는 작업의 남은 브랜치, `chief/`가 아닌 브랜치는 지우지 않는다.
 - 보고판은 작업자가 실제로 도는지, PR이 실제로 머지됐는지 모른다. 파일에 적힌 것만 읽는다.
 - 사용량은 화면, 상태 줄 원본 파일, Claude Code가 받아 둔 값(`~/.claude.json`), 세션 기록에서 읽는다. 상태 줄 파일과 캐시는 창마다 더 최근 값을 쓰고, 60분 넘으면 버린다. `usage.py --line`에 출처와 `N분 전 값`을 함께 낸다. 파일 기본값은 `<상태>/usage-statusline.json`이며 `--statusline-file`·`CHIEF_OF_STAFF_USAGE_FILE`로 바꾼다. 파일을 쓰는 Node 조각과 삽입 위치는 [routing.md](references/routing.md#상태-줄-원본을-파일로-남기기)에 있다(자동 설치하지 않음). Fable은 기존 화면·캐시에 있는 값만 읽는다. `--refresh <분>`은 두 로컬 출처 모두 그보다 오래됐거나 쓸 값이 없을 때만 `claude -p /usage`를 부른다. Codex는 기존 조건대로 `codex app-server`에서 받는다. 리셋권은 Codex는 장 수와 첫 만료까지, Claude는 안 쓴 것이 있는지(Claude Code가 확인해 둔 때만)까지만 읽는다. Claude 리셋권 장 수와 언제 채워지는지는 Settings > Usage에서 본다. 리셋권을 쓰는 명령은 부르지 않는다.
 - 여러 컴퓨터나 여러 사람이 상태를 나눠 쓰는 것은 고려하지 않았다. 비서실장 세션은 한 번에 하나만 연다.
