@@ -2673,6 +2673,27 @@ class Cleanup(Base):
         self.assertIn("색인과 바이트가 다른 추적 파일이 있음(1개)" if hidden else "커밋하지 않은 변경이 있음", self.skipped(done.stdout))
         self.assertIn("Pay-Fix.TXT", os.listdir(wt))
 
+    def test_permission_change_hidden_by_inherited_setting_is_held(self):
+        """core.fileMode=false를 물려받은 worktree에서는 git status가 실행 권한만 바꾼 것을 보여 주지 않는다."""
+        self.on()
+        wt, _, _ = self.ship("pay-fix")
+        self.git(self.proj, "config", "core.fileMode", "false")
+        (wt / "pay-fix.txt").chmod(0o755)
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "")
+        done = self.cli("--apply")
+        self.assertIn("정리함 0개", done.stdout)
+        self.assertIn("색인과 바이트가 다른 추적 파일이 있음(1개)", self.skipped(done.stdout))
+        self.assertTrue(os.access(wt / "pay-fix.txt", os.X_OK))
+
+    def test_two_names_that_differ_only_in_letter_case_are_held(self):
+        """core.ignoreCase=true인 저장소의 worktree가 대소문자를 가리는 볼륨에 있으면, 추적 파일과 철자만 다른 새 파일을 git status가 숨긴다."""
+        cleanup, _ = self.inside()
+        wt, _, _ = self.ship("pay-fix")
+        self.assertEqual(cleanup.differing(str(wt)), 0)
+        real = os.listdir
+        with mock.patch.object(cleanup.os, "listdir", lambda folder: [*real(folder), b"PAY-FIX.txt"]):   # 이 볼륨이 못 만드는 이름을 목록에 넣는다
+            self.assertEqual(cleanup.differing(str(wt)), 2)   # 그 폴더의 추적 파일(README.md, pay-fix.txt)을 모두 다른 것으로 센다
+
     def test_commits_kept_only_by_the_worktree_head_log_are_held(self):
         """커밋한 뒤 reset --hard로 되돌리면 파일과 HEAD는 깨끗하고, 그 커밋은 그 worktree의 ORIG_HEAD와 HEAD 기록(reflog)에만 남는다."""
         self.on()
@@ -2776,6 +2797,19 @@ class Cleanup(Base):
         self.assertEqual(self.local(), ["main"])
         self.assertIn(branch, self.remote())
         self.assertNotIn('[branch "chief/dropped"]', (self.proj / ".git/config").read_text())   # 추적 설정도 남기지 않는다
+
+    def test_branch_description_written_by_the_user_is_kept(self):
+        """git branch --edit-description으로 쓴 글은 branch.<이름>.description에만 있다. 추적 설정을 치우며 함께 지우지 않는다."""
+        self.on()
+        wt, branch, _ = self.ship("pay-fix")
+        self.git(self.proj, "config", f"branch.{branch}.description", "커버레터 초안")
+        self.git(self.proj, "config", f"branch.{branch}.rebase", "true")
+        self.assertEqual(self.git(self.proj, "config", f"branch.{branch}.merge"), f"refs/heads/{branch}")
+        self.assertIn("정리함 1개", self.cli("--apply").stdout)
+        self.assertNotIn(branch, self.local())
+        self.assertEqual(self.git(self.proj, "config", f"branch.{branch}.description"), "커버레터 초안")
+        left = self.git(self.proj, "config", "--get-regexp", r"^branch\.chief/pay-fix\.")
+        self.assertEqual(left, f"branch.{branch}.description 커버레터 초안")
 
     def test_stale_remote_tracking_ref_does_not_count_as_pushed(self):
         """원격 브랜치가 그새 지워졌으면 로컬의 origin/… 기록만으로 '원격에 있다'고 보지 않는다."""
@@ -3024,7 +3058,8 @@ class CleanupDocs(unittest.TestCase):
                      "기준 브랜치", "`tasks/<id>/`", "무시되는 파일", "세션을 닫을지는 매번", "정리함 N개", "`--force`", "`decisions.md`",
                      "원격 브랜치는 지우지 않는다", "`git update-ref --no-deref -d", "모두 닫혔다", "`--repo`", "assume-unchanged", "누구나 켤 수 있다",
                      "`refs/pull/<번호>/head`", "clean 필터", "진행 중인", "마지막으로 HEAD를 읽은 뒤", "`ORIG_HEAD`", "reflog", "바이트",
-                     "원격을 읽은 뒤", "로컬 브랜치의 이름 그대로", "이전 값", "대문자", "켠 값을 읽은 뒤", "표준 오류의 줄을 먼저"):
+                     "원격을 읽은 뒤", "로컬 브랜치의 이름 그대로", "이전 값", "대문자", "켠 값을 읽은 뒤", "표준 오류의 줄을 먼저",
+                     "`FETCH_HEAD`", "`COMMIT_EDITMSG`", "실행 권한", "`description`"):
             self.assertIn(need, rules, need)
 
     def test_script_has_no_outward_or_forced_command(self):

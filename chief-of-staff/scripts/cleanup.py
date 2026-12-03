@@ -220,7 +220,8 @@ def vague(text, root):
 
 
 def differing(real):
-    """추적 파일 가운데 작업 폴더의 바이트가 색인에 적힌 것과 다른 것의 수. 읽지 못하면 None.
+    """추적 파일 가운데 작업 폴더의 것이 색인에 적힌 것과 다른 것의 수(바이트, 이름의 철자, 실행 권한). 읽지 못하면 None.
+    한 폴더에 대소문자만 다른 이름이 둘 있어도 다른 것으로 센다(git이 그 가운데 하나를 못 볼 수 있다).
     git status는 clean 필터·ident 같은 변환을 거친 뒤에 견주므로 변환이 지우는 수정을 보여 주지 않는다. 여기서는 거치지 않는다."""
     code, out, _ = git(real, "ls-files", "-s", "-z", raw=True)
     if code != 0:
@@ -231,6 +232,8 @@ def differing(real):
         """그 폴더에 그 철자 그대로의 이름이 있나. 대소문자를 가리지 않는 파일 시스템에서는 철자만 바꾼 이름도 열린다."""
         if folder not in seen:
             seen[folder] = {unicodedata.normalize("NFC", os.fsdecode(n)) for n in os.listdir(folder)}
+            if len({n.casefold() for n in seen[folder]}) != len(seen[folder]):
+                seen[folder] = set()   # 대소문자만 다른 이름이 함께 있다. 이 폴더의 추적 파일은 모두 다른 것으로 센다
         return unicodedata.normalize("NFC", os.fsdecode(name)) in seen[folder]
 
     for row in out.split(b"\0")[:-1]:
@@ -247,6 +250,8 @@ def differing(real):
                 blob.update(b"blob %d\0" % len(target) + target)
             elif mode in (b"100644", b"100755") and not os.path.islink(path):
                 with open(path, "rb") as f:
+                    if bool(os.fstat(f.fileno()).st_mode & 0o100) != (mode == b"100755"):
+                        raise PermissionError(path)   # core.fileMode=false면 git status가 실행 권한만 바꾼 것을 보여 주지 않는다
                     blob.update(b"blob %d\0" % os.fstat(f.fileno()).st_size)
                     for chunk in iter(lambda: f.read(1 << 20), b""):
                         blob.update(chunk)
@@ -513,7 +518,8 @@ def remove(judge, v, say):
         # 브랜치가 판정한 커밋에 있을 때만 지워진다. 그새 다른 브랜치를 가리키는 링크로 바뀌었어도 따라가지 않는다
         if step("update-ref", "--no-deref", "-d", "refs/heads/" + branch, v["head"]) != 0:
             return done, "로컬 브랜치가 판정 뒤에 움직였거나 지우기가 거부됨"
-        git(main, "config", "--remove-section", "branch." + branch)   # 남은 추적 설정. 없으면 그만이다
+        for key in ("remote", "merge", "rebase"):   # git이 스스로 적는 추적 설정만 치운다. description 같은 사용자의 글은 남긴다
+            git(main, "config", "--unset-all", f"branch.{branch}.{key}")
         done.append("로컬 브랜치 지움")
     return done, ""
 
