@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """보고판. 상태 폴더를 읽어 누가 움직일 차례인지 나누고, 지금 볼 것 3개를 고른다.
 
-읽기만 한다. 파일을 쓰거나 명령을 실행하거나 네트워크를 쓰지 않는다.
+읽기만 한다. 파일을 쓰거나 네트워크를 쓰지 않는다. 실행하는 명령은 디스크를 재는 `df` 하나다.
+둘째 줄에 디스크 사용률·한도와 디스크 대기열(disk_queue.py)에서 기다리는 작업을 보인다.
 정렬: 사람 차례 → 마감(7일 이내, 지난 것 먼저) → 막힌 것 → focus.md 우선순위.
 """
 import argparse
@@ -11,6 +12,10 @@ import os
 import re
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True   # 설치된 스킬 폴더에 __pycache__를 남기지 않는다
+sys.path.append(str(Path(__file__).resolve().parent))   # -I로 돌리면 이 폴더가 경로에 없다
+import disk  # noqa: E402
 
 RESULTS = ("done", "needs-decision", "needs-human", "blocked", "failed")
 KINDS = ("ship", "run", "scout")
@@ -193,7 +198,25 @@ def manager_rows(tasks):
     return visible, rows
 
 
-def board(home, today):
+def disk_line(home, fake, warn):
+    """디스크 사용률·한도와 대기열 한 줄. 한도 이상이면 새로 만들지 않는다는 것을 함께 적는다."""
+    import disk_queue  # disk_queue가 이 파일의 read_brief를 쓴다. 여기서 불러야 서로 물리지 않는다
+    try:
+        ids = [item["id"] for item in disk_queue.load(home)]
+        waiting = f"대기열 {len(ids)}개" + (f"({', '.join(ids)})" if ids else "")
+    except disk_queue.BadQueue as err:
+        ids, waiting = [], "대기열 읽지 못함"
+        warn.append(str(err))
+    now = disk.gate(home, fake=fake)
+    if now["verdict"] == "모름":
+        return f"디스크: 재지 못함({now['error']}) · {waiting}"
+    line = f"디스크: {disk.shown(now['now'])}% 사용 · 한도 {now['limit']:g}%"
+    if now["verdict"] == "보류":
+        return line + f" 이상이라 새 작업 공간·세션을 만들지 않는다 · {waiting}"
+    return line + f" · {waiting}" + (". `disk_queue.py next`로 나갈 것을 본다" if ids else "")
+
+
+def board(home, today, fake_disk=None):
     warn, tasks = [], []
     receipts_from = None
     cutoff = read(home / "receipts-from")
@@ -236,7 +259,7 @@ def board(home, today):
     for name in ("내 차례", "읽을 것", "작업 중", "마감", "끝남"):
         groups[name] = sorted((i for i in visible + dated if i["group"] == name), key=key)
 
-    out = [f"상태 폴더: {home} · 오늘 {today}"]
+    out = [f"상태 폴더: {home} · 오늘 {today}", disk_line(home, fake_disk, warn)]
     if order:
         out.append("우선순위: " + " > ".join(order))
     if managers:
@@ -263,12 +286,13 @@ def main():
     parser = argparse.ArgumentParser(description="비서실장 보고판(읽기 전용)")
     parser.add_argument("--home", default=os.environ.get("CHIEF_OF_STAFF_HOME") or "~/.chief-of-staff", help="상태 폴더")
     parser.add_argument("--today", type=datetime.date.fromisoformat, default=datetime.date.today(), help="YYYY-MM-DD")
+    parser.add_argument("--disk", help="시험용. 디스크를 재는 대신 읽을 disk.py measure --json 파일")
     args = parser.parse_args()
     home = Path(args.home).expanduser()
     if not home.is_dir():
         print(f"상태 폴더가 없음: {home} (빈 보고판이 아니다. CHIEF_OF_STAFF_HOME을 확인할 것)", file=sys.stderr)
         return 2
-    print(board(home, args.today))
+    print(board(home, args.today, args.disk))
     return 0
 
 
