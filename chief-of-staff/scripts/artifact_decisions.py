@@ -53,7 +53,26 @@ def load_theme(config=None):
     if "strict_colors" in data and not isinstance(data["strict_colors"], bool):
         raise ValueError("strict_colors는 boolean이어야 합니다")
     return {"tokens": tokens, "cards": cards, "config": str(path), "file": data["tokens_file"],
-            "strict_colors": data.get("strict_colors", False)}
+            "strict_colors": data.get("strict_colors", False), "visual": visual_limits(data.get("visual", False))}
+
+
+VISUAL_DEFAULTS = {"max_paragraph_sentences": 2, "max_paragraphs_per_section": 1,
+                   "require_visual_per_section": True, "max_text_chars_per_visual": 600}
+
+
+def visual_limits(value):
+    """테마 설정의 visual: 없거나 false면 끔, true면 기본 한도, 객체면 기본 위에 덮는다."""
+    if value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict) or set(value) - set(VISUAL_DEFAULTS):
+        raise ValueError("visual은 true/false 또는 " + ", ".join(VISUAL_DEFAULTS) + " 키만 가진 객체여야 합니다")
+    for key, given in value.items():
+        if isinstance(VISUAL_DEFAULTS[key], bool) != isinstance(given, bool) or (
+                not isinstance(given, bool) and (not isinstance(given, int) or given < 1)):
+            raise ValueError(f"visual.{key}는 " + ("boolean" if isinstance(VISUAL_DEFAULTS[key], bool) else "1 이상의 정수") + "여야 합니다")
+    return {**VISUAL_DEFAULTS, **value}
 
 
 def check_theme(source, theme):
@@ -66,6 +85,105 @@ def check_theme(source, theme):
     if any(n.text().lstrip().startswith(theme["tokens"]) for n in styles):
         return errors
     return errors + [f'테마 검사: {theme["file"]}의 토큰 블록을 표식 포함 <style> 맨 앞에 그대로 붙이세요 (설정: {theme["config"]})']
+
+
+VISUAL_TAGS = {"svg", "table", "canvas"}
+NOTE_CLASSES = {"label", "note", "caption", "source"}
+SENTENCE_END = re.compile(r"[.!?。…](?=\s|$|[\"')\]」』])")
+
+
+def _classes(n):
+    return set((n.attrs.get("class") or "").split())
+
+
+def _is_visual(n):
+    return n.tag in VISUAL_TAGS or "data-visual" in n.attrs or (n.tag == "pre" and "mermaid" in _classes(n))
+
+
+def _hidden(n, in_summary_ok=True):
+    """접힌 details(요약 줄 제외)·hidden·결정 키트·template 안이면 첫 화면 글이 아니다."""
+    while n is not None:
+        if "hidden" in n.attrs or "chief-dk" in _classes(n) or n.tag in SKIP:
+            return True
+        if n.tag == "details":
+            return True
+        if n.tag == "summary" and in_summary_ok and n.parent is not None and n.parent.tag == "details":
+            n = n.parent.parent
+            continue
+        n = n.parent
+    return False
+
+
+def _in_visual(n):
+    a = n.parent
+    while a is not None and not _is_visual(a):
+        a = a.parent
+    return a is not None
+
+
+def _owner(n, sids):
+    a = n.parent
+    while a is not None and id(a) not in sids:
+        a = a.parent
+    return a
+
+
+def _own_text(n, sids):
+    out = []
+    for c in n.children:
+        if isinstance(c, str):
+            out.append(c)
+        elif not (c.tag in SKIP | {"title", "details"} or id(c) in sids or _is_visual(c) or "hidden" in c.attrs or "chief-dk" in _classes(c)):
+            out.append(_own_text(c, sids))
+        elif c.tag == "details":
+            out.extend(_own_text(s, sids) for s in c.children if not isinstance(s, str) and s.tag == "summary")
+    return " ".join(out)
+
+
+def check_visual(source, theme):
+    """글 밀도 검사. 반환: (오류 줄, 알림 줄). 설정이 없으면 아무것도 하지 않는다."""
+    limits = theme and theme.get("visual")
+    if not limits:
+        return [], []
+    page = Page(source)
+    off = [n for n in page.nodes if n.tag == "meta" and n.attrs.get("name") == "chief:visual"]
+    if off:
+        m = re.fullmatch(r"\s*off\b[\s·:—-]*(.*?)\s*", off[0].attrs.get("content") or "", re.S)
+        if len(off) != 1 or not m or not m[1]:
+            return ['글 밀도 검사: chief:visual은 하나만, content="off · 까닭" 꼴로 까닭을 적으세요'], []
+        return [], ["글 밀도 검사 꺼짐: " + m[1]]
+    sections = [n for n in page.nodes if n.tag == "section" and not _hidden(n)]
+    whole = not sections
+    if whole:
+        page = Page("<section>" + source + "</section>")
+        sections = [page.nodes[0]]
+    sids, errors = {id(n) for n in sections}, []
+    for i, sec in enumerate(sections, 1):
+        if whole:
+            name = "본문(섹션 없음)"
+        else:
+            heading = next((n.text().strip() for n in page.nodes if n.tag in {"h1", "h2", "h3", "h4"} and n.inside(sec)), "")
+            name = (("#" + sec.attrs["id"]) if sec.attrs.get("id") else f"{i}번째 섹션") + (f"({heading[:30]})" if heading else "")
+        paras = [n for n in page.nodes if n.tag == "p" and _owner(n, sids) is sec and not _hidden(n)
+                 and not _classes(n) & NOTE_CLASSES and not _in_visual(n)]
+        texts = [" ".join(p.text().split()) for p in paras]
+        paras = [t for t in texts if t and not re.fullmatch(r"\[.*\]", t)]
+        visuals = [n for n in page.nodes if _is_visual(n) and n.inside(sec) and not _hidden(n) and not _in_visual(n)]
+        chars = len("".join(_own_text(sec, sids).split()))
+        why = []
+        if len(paras) > limits["max_paragraphs_per_section"]:
+            why.append(f"문단 {len(paras)}개(한도 {limits['max_paragraphs_per_section']})")
+        for j, t in enumerate(paras, 1):
+            count = max(1, len(SENTENCE_END.findall(t)))
+            if count > limits["max_paragraph_sentences"]:
+                why.append(f"{j}번째 문단 {count}문장(한도 {limits['max_paragraph_sentences']})")
+        if not visuals and (i == 1 or limits["require_visual_per_section"]):
+            why.append("시각 요소 없음" + (" · 첫 화면에 그림이 필요해요" if i == 1 else ""))
+        if chars > limits["max_text_chars_per_visual"] * max(1, len(visuals)):
+            why.append(f"글 {chars}자 / 시각 요소 {len(visuals)}개(한도 {limits['max_text_chars_per_visual']}자/개)")
+        if why:
+            errors.append(f"글 밀도: {name} — " + " · ".join(why))
+    return errors, []
 
 
 @dataclass
@@ -295,7 +413,10 @@ def main():
         theme = load_theme(args.theme)
         if args.command == "inject":
             source = inject(source, json.loads(args.decisions.read_text("utf-8")), args.name, theme)
-        errors = check(source) + check_theme(source, theme)
+        dense, notes = check_visual(source, theme)
+        errors = check(source) + check_theme(source, theme) + dense
+        for note in notes:
+            print("알림: " + note)
         if errors:
             for error in errors:
                 print("실패: " + error, file=sys.stderr)
