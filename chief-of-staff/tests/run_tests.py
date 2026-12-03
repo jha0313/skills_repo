@@ -3185,5 +3185,197 @@ class CleanupDocs(unittest.TestCase):
         self.assertIn('step("update-ref", "--no-deref", "-d", "refs/heads/" + branch, v["head"])', code)   # 지우는 명령에 판정한 커밋이 들어간다
 
 
+RELIEF = SKILL / "scripts" / "disk_relief.py"
+GIB = 2 ** 30
+FAKE_RELIEF = r"""import json, sys, time
+marker, disk, used, avail, rc, sleep = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6])
+open(marker, "a", encoding="utf-8").write(json.dumps(sys.argv[7:]) + "\n")
+time.sleep(sleep)
+json.dump({"used": used, "avail": avail}, open(disk, "w", encoding="utf-8"))
+print("정리함 3개")
+sys.exit(rc)
+"""
+
+
+class DiskRelief(Base):
+    def setUp(self):
+        super().setUp()
+        self.disk = self.home / "fake-disk.json"
+        self.marker = self.home / "ran.txt"
+        self.helper = self.home / "fake_relief.py"
+        self.helper.write_text(FAKE_RELIEF, "utf-8")
+
+    def usage(self, used_gib, avail_gib):
+        self.disk.write_text(json.dumps({"used": used_gib * GIB, "avail": avail_gib * GIB}), "utf-8")
+
+    def on(self, used_gib=80, avail_gib=20, rc=0, sleep=0, extra=(), **more):
+        """정리 명령을 켠다. 가짜 명령은 돈 흔적을 남기고 측정값을 (used, avail)로 바꾼다."""
+        command = [sys.executable, "-I", str(self.helper), str(self.marker), str(self.disk), str(used_gib * GIB), str(avail_gib * GIB),
+                   str(rc), str(sleep), *extra]
+        (self.home / "disk-relief.json").write_text(json.dumps({"command": command, "said": "디스크가 차면 이걸로 정리해", **more}), "utf-8")
+
+    def relief(self, *args):
+        proc = subprocess.run([sys.executable, "-I", str(RELIEF), "--home", str(self.home), "--disk", str(self.disk), "--json", *args],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.stderr, "")
+        return proc.returncode, json.loads(proc.stdout)
+
+    def runs(self):
+        return self.marker.read_text("utf-8").splitlines() if self.marker.exists() else []
+
+    def test_below_limit_allows_and_runs_nothing(self):
+        self.usage(89, 11)
+        self.on()
+        code, out = self.relief("--apply")
+        self.assertEqual((code, out["verdict"], out["ran"]), (0, "허용", None))
+        self.assertEqual(self.runs(), [])
+
+    def test_at_limit_without_config_holds_as_before(self):
+        self.usage(90, 10)
+        code, out = self.relief("--apply")
+        self.assertEqual((code, out["verdict"]), (1, "보류"))
+        self.assertIn("꺼져 있음", out["why"])
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["fake-disk.json", "fake_relief.py", "user-home"])   # 아무것도 만들지 않는다
+
+    def test_without_apply_only_says_what_would_run(self):
+        self.usage(93, 7)
+        self.on()
+        code, out = self.relief()
+        self.assertEqual((code, out["verdict"], out["ran"]), (1, "보류", None))
+        self.assertIn("--apply", out["why"])
+        self.assertEqual(self.runs(), [])
+
+    def test_apply_runs_once_then_measures_again(self):
+        self.usage(93, 7)
+        self.on(used_gib=88, avail_gib=12)
+        code, out = self.relief("--apply")
+        self.assertEqual((code, out["verdict"], out["ran"]["rc"]), (0, "허용", 0))
+        self.assertEqual((round(out["before"]), round(out["after"])), (93, 88))
+        self.assertIn("정리함 3개", out["ran"]["tail"])
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_still_full_after_relief_holds_and_does_not_retry(self):
+        self.usage(95, 5)
+        self.on(used_gib=91, avail_gib=9)
+        code, out = self.relief("--apply")
+        self.assertEqual((code, out["verdict"]), (1, "보류"))
+        self.assertIn("다시 잼 91%", out["why"])
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_failed_command_is_reported_and_judged_by_the_new_measurement(self):
+        self.usage(95, 5)
+        self.on(used_gib=95, avail_gib=5, rc=3)
+        code, out = self.relief("--apply")
+        self.assertEqual((code, out["ran"]["rc"]), (1, 3))
+        self.assertIn("종료 코드 3", out["why"])
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_timeout_stops_the_command_and_holds(self):
+        self.usage(95, 5)
+        self.on(used_gib=80, avail_gib=20, sleep=20, timeout_s=1)
+        code, out = self.relief("--apply")
+        self.assertEqual((code, out["ran"]["rc"]), (1, None))
+        self.assertIn("1초 안에 끝나지 않아", out["why"])
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_missing_program_holds(self):
+        self.usage(95, 5)
+        (self.home / "disk-relief.json").write_text(json.dumps({"command": [str(self.home / "no-such-tool")], "said": "켜"}), "utf-8")
+        code, out = self.relief("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("실행하지 못함", out["why"])
+
+    def test_arguments_are_not_given_to_a_shell(self):
+        self.usage(95, 5)
+        bait = self.home / "made-by-shell"
+        self.on(extra=[f"; touch {bait}", "$(touch " + str(bait) + ")"])
+        self.relief("--apply")
+        self.assertEqual(json.loads(self.runs()[0]), [f"; touch {bait}", "$(touch " + str(bait) + ")"])
+        self.assertFalse(bait.exists())
+
+    def test_broken_config_is_unknown_and_runs_nothing(self):
+        good = {"command": [sys.executable, "-I", str(self.helper), str(self.marker), str(self.disk), "1", "9", "0", "0"], "said": "켜"}
+        for bad in ("{", json.dumps([]), json.dumps({**good, "shell": True}), json.dumps({**good, "command": "rm -rf x"}),
+                    json.dumps({**good, "command": []}), json.dumps({**good, "command": ["a", 3]}), json.dumps({**good, "said": " "}),
+                    json.dumps({"command": good["command"]}), json.dumps({**good, "timeout_s": 0}), json.dumps({**good, "timeout_s": True})):
+            with self.subTest(bad=bad[:60]):
+                self.usage(95, 5)
+                (self.home / "disk-relief.json").write_text(bad, "utf-8")
+                code, out = self.relief("--apply")
+                self.assertEqual((code, out["verdict"], out["ran"]), (2, "모름", None))
+                self.assertEqual(self.runs(), [])
+
+    def test_limit_comes_from_disk_json_and_a_broken_one_is_unknown(self):
+        self.usage(92, 8)
+        (self.home / "disk.json").write_text('{"limit_pct": 95}', "utf-8")
+        self.assertEqual(self.relief("--apply")[0], 0)
+        for bad in ("{", "{}", '{"limit_pct": "90"}', '{"limit_pct": 100}', '{"limit_pct": true}'):
+            with self.subTest(bad=bad):
+                (self.home / "disk.json").write_text(bad, "utf-8")
+                self.on()
+                self.assertEqual(self.relief("--apply")[0], 2)
+        self.assertEqual(self.runs(), [])
+
+    def test_unreadable_measurement_is_unknown(self):
+        for bad in ("{", "[]", '{"used": 1}', '{"used": 0, "avail": 0}', '{"used": -1, "avail": 5}'):
+            with self.subTest(bad=bad):
+                self.disk.write_text(bad, "utf-8")
+                self.on()
+                self.assertEqual(self.relief("--apply")[0], 2)
+        self.assertEqual(self.runs(), [])
+
+    def test_shown_rate_is_floored_so_it_never_looks_like_the_limit(self):
+        self.disk.write_text(json.dumps({"used": 8999, "avail": 1001}), "utf-8")   # 89.99%
+        code, out = self.relief()
+        self.assertEqual(code, 0)
+        self.assertIn("디스크 89.9%", out["why"])
+
+    def test_real_df_is_read(self):
+        proc = subprocess.run([sys.executable, "-I", str(RELIEF), "--home", str(self.home), "--json"], capture_output=True, text=True,
+                              encoding="utf-8", timeout=60)
+        out = json.loads(proc.stdout)
+        self.assertIn(proc.returncode, (0, 1), out)
+        self.assertTrue(0 < out["before"] < 100)
+        self.assertIsNone(out["ran"])
+
+    def test_text_output_ends_with_the_verdict_line(self):
+        self.usage(93, 7)
+        self.on(used_gib=88, avail_gib=12)
+        proc = subprocess.run([sys.executable, "-I", str(RELIEF), "--home", str(self.home), "--disk", str(self.disk), "--apply"],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.returncode, 0)
+        self.assertRegex(proc.stdout.strip().splitlines()[-1], r"^디스크 판정: 허용 · 디스크 93% ≥ 한도 90% → 정리 명령 .+ 실행\(종료 코드 0, .+초\) → 다시 잼 88%\(한도 90%\)$")
+        self.assertIn("  정리함 3개", proc.stdout)
+
+
+class DiskReliefDocs(unittest.TestCase):
+    def read(self, name):
+        return (SKILL / name).read_text("utf-8")
+
+    def test_skill_runs_relief_before_making_a_workspace_and_names_the_exception(self):
+        skill = self.read("SKILL.md")
+        step3 = skill.split("### 3.")[1].split("### 4.")[0]
+        for need in ("`disk_relief.py --apply`", "한 번 돌리고 다시 잰다", "`보류`·`모름`이면 만들지 않고", "references/dispatch.md#디스크가-찼을-때"):
+            self.assertIn(need, step3, need)
+        step6 = skill.split("### 6.")[1].split("### 7.")[0].splitlines()[1]
+        for need in ("`disk_relief.py`", "삭제의 예외는 둘이다"):
+            self.assertIn(need, step6, need)
+        self.assertEqual(step6.count("기본은 꺼짐"), 2)
+        self.assertIn("`disk_relief.py --apply`", skill.split("## 언제 쓰나")[0])
+
+    def test_rules_say_default_off_once_and_what_the_skill_cannot_check(self):
+        rules = self.read("references/dispatch.md").split("## 디스크가 찼을 때")[1]
+        for need in ("기본은 꺼짐", "/disk-relief.json`", "`said`", '"command"', "/disk.json`", "**한 번만**", "셸을 거치지 않고", "검사하지 못한다",
+                     "누구나 켤 수 있다", "`보류`·`모름`이면", "계획 출력", "이어 시키는 일은 판정하지 않는다", "종료 코드 0"):
+            self.assertIn(need, rules, need)
+
+    def test_script_deletes_nothing_itself_and_holds_no_personal_path(self):
+        code = self.read("scripts/disk_relief.py")
+        for banned in ("shell=True", "rmtree", "os.remove", "unlink", "os.system", "/Users/", "/Volumes/"):
+            self.assertNotIn(banned, code, banned)
+        for name in ("SKILL.md", "README.md", "references/dispatch.md"):
+            self.assertNotIn("/Users/", self.read(name), name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
