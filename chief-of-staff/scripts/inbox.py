@@ -2,8 +2,8 @@
 """보고판. 상태 폴더를 읽어 누가 움직일 차례인지 나누고, 지금 볼 것 3개를 고른다.
 
 읽기만 한다. 파일을 쓰거나 명령을 실행하거나 네트워크를 쓰지 않는다.
-요청 기록(request_log.py)을 쓰고 있으면 열린 요청과 작업에 잇지 않은 요청(누락 의심)의 수를 한 줄로 보인다.
 정렬: 사람 차례 → 마감(7일 이내, 지난 것 먼저) → 막힌 것 → focus.md 우선순위.
+요청 기록(request_log.py)을 쓰고 있으면 열린 요청과 작업에 잇지 않은 요청(누락 의심)의 수를 한 줄로 보인다.
 """
 import argparse
 import datetime
@@ -176,6 +176,14 @@ def line_of(item):
     return f"{item['id']} · {where}{due} · {item['note']}"
 
 
+def request_line(home, warn):
+    """요청 기록이 있으면 열린 요청과 누락 의심 수 한 줄, 없으면 None."""
+    sys.dont_write_bytecode = True   # 설치된 스킬 폴더에 __pycache__를 남기지 않는다
+    sys.path.append(str(Path(__file__).resolve().parent))   # -I로 돌리면 이 폴더가 경로에 없다
+    import request_log  # request_log가 이 파일의 read_brief를 쓴다. 여기서 불러야 서로 물리지 않는다
+    return request_log.board_line(home, warn)
+
+
 def manager_rows(tasks):
     """매니저별로 접되 내 차례의 질문·오류·근거 부족은 모두 그대로 남긴다."""
     managed = {}
@@ -192,14 +200,6 @@ def manager_rows(tasks):
         done = sum(t["group"] == "끝남" for t in items)
         rows.append(f"{project} · 매니저 {short(manager, 60)} · 작업 중 {working} · 사람 차례 {human} · 끝남 {done}")
     return visible, rows
-
-
-def request_line(home, warn):
-    """요청 기록이 있으면 열린 요청과 누락 의심 수 한 줄, 없으면 None."""
-    sys.dont_write_bytecode = True   # 설치된 스킬 폴더에 __pycache__를 남기지 않는다
-    sys.path.append(str(Path(__file__).resolve().parent))   # -I로 돌리면 이 폴더가 경로에 없다
-    import request_log  # request_log가 이 파일의 read_brief를 쓴다. 여기서 불러야 서로 물리지 않는다
-    return request_log.board_line(home, warn)
 
 
 def board(home, today):
