@@ -9,6 +9,22 @@ FILES = {
     ".github/pr-review-lite/review.py": "review.py",
     ".github/workflows/pr-review-lite.yml": "pr-review-lite.yml",
 }
+# --auto-merge on: the job may merge, so it needs write access and time to wait for CI.
+AUTO_MERGE = (
+    ("  contents: read\n", "  contents: write\n"),
+    ("    timeout-minutes: 5\n", "    timeout-minutes: 30\n"),
+    (' --post\n', ' --post --merge-if-ready --wait-ci 20\n'),
+)
+
+
+def workflow(auto_merge):
+    text = (KIT / "pr-review-lite.yml").read_text(encoding="utf-8")
+    if auto_merge:
+        for old, new in AUTO_MERGE:
+            if text.count(old) != 1:
+                raise ValueError(f"Unexpected workflow template near {old.strip()!r}")
+            text = text.replace(old, new)
+    return text.encode()
 
 
 def main():
@@ -17,7 +33,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="preview (default)")
     mode.add_argument("--apply", action="store_true", help="write only the listed files")
+    parser.add_argument("--auto-merge", choices=("on", "off"),
+                        help="on: merge when CI passes and the overall signal is not red (recommended)")
     args = parser.parse_args()
+    if args.apply and not args.auto_merge:
+        parser.error("Choose --auto-merge on (merge when CI passes and the overall signal is not red; "
+                     "recommended) or --auto-merge off.")
     root = args.target.resolve()
     if not root.is_dir():
         parser.error("Target directory does not exist. Pass a local checkout path or run git init <target> first.")
@@ -33,7 +54,8 @@ def main():
     pending = {}
     for relative, source in FILES.items():
         dest = root / relative
-        content = (KIT / source).read_bytes()
+        content = (workflow(args.auto_merge == "on") if source.endswith(".yml")
+                   else (KIT / source).read_bytes())
         if dest.resolve() != dest or dest.is_symlink():
             parser.error(f"Refusing symlink in destination: {relative}")
         if any(parent.exists() and not parent.is_dir() for parent in (dest.parent, dest.parent.parent)):
@@ -56,7 +78,10 @@ def main():
                 dest.unlink(missing_ok=True)
             sys.exit("Setup could not write the files.")
     print("Mode:", "apply" if args.apply else "dry-run")
-    print("Optional Actions secret: PR_REVIEW_OPENAI_API_KEY")
+    print("Auto-merge:", {"on": "on (CI passed and overall signal not red)", "off": "off"}.get(
+        args.auto_merge, "not chosen; pass --auto-merge on (recommended) or off"))
+    print("Optional Codex review: gh secret set PR_REVIEW_OPENAI_API_KEY -R OWNER/REPO")
+    print("  or Settings > Secrets and variables > Actions > New repository secret")
     print("Optional Actions variables: PR_REVIEW_MODEL, PR_REVIEW_LANGUAGE")
 
 

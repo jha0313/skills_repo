@@ -1,3 +1,4 @@
+import base64
 import contextlib
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -100,9 +101,11 @@ class ReviewTests(unittest.TestCase):
         ]}
         response = {"status": "completed", "output": [{"type": "reasoning"}, message]}
         with patch.object(review, "urlopen", return_value=io.StringIO(json.dumps(response))) as call:
-            result = review.codex(PR, "fixture", "fixture-model", "Korean")
+            result = review.codex(PR, "fixture", "fixture-model", "Korean", "- **R-01** · keep the minimum")
         self.assertEqual(result, MODEL_REVIEW)
         payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(json.loads(payload["input"])["review_md"], "- **R-01** · keep the minimum")
+        self.assertIn("[R-01]", payload["instructions"])
         self.assertFalse(payload["store"])
         self.assertNotIn("tools", payload)
         self.assertEqual(payload["text"]["format"]["type"], "json_schema")
@@ -142,17 +145,27 @@ class ReviewTests(unittest.TestCase):
         cases = [([], "pending", 0, "unknown"), ([], "success", 1, "passed"),
                  ([success], "pending", 0, "passed"), ([success, {"status": "queued"}], "pending", 0, "pending"),
                  ([success], "failure", 1, "failed"),
-                 ([{"status": "completed", "conclusion": "skipped"}], "pending", 0, "unknown")]
+                 ([{"status": "completed", "conclusion": "skipped"}], "pending", 0, "unknown"),
+                 ([success, {"status": "in_progress", "name": "pr-review-lite"}], "pending", 0, "passed")]
         for checks, state, count, expected in cases:
             with self.subTest(expected=expected), patch.object(review, "gh", side_effect=[checks, {"state": state, "total_count": count}]):
                 self.assertEqual(review.ci_status("demo/store", "head"), expected)
 
     def test_ranked_report_covers_all_prs(self):
-        report = review.report([{**PR, "number": 1, "files": [UI_FILE]}, PR])
-        self.assertIn("Pull requests · 2", report)
-        self.assertLess(report.index("## #2"), report.index("## #1"))
+        report = review.report([{**PR, "number": 1, "files": [UI_FILE]}, PR], "fixture")
+        self.assertIn("PR 2건 / 2 PRs · fixture", report)
+        self.assertLess(report.index("| #2 "), report.index("| #1 "))
         self.assertIn("Allow smaller orders", report)
-        self.assertIn(PAYMENT_FILE["filename"], report)
+        self.assertIn("store/payments/charge.py · 🔴 72 · #2", report)
+        self.assertIn(review.KEPT[review.RULES], report)
+
+    def test_rebuilt_report_keeps_hand_written_rules_and_checks(self):
+        previous = review.report([PR], "old").replace(review.KEPT[review.RULES], "- **R-01** · keep it") \
+            .replace(review.KEPT[review.CHECKS], "- `make test`")
+        rebuilt = review.report([PR, {**PR, "number": 3}], "new", previous)
+        self.assertIn("## 규칙 / Rules\n\n- **R-01** · keep it\n\n## 검사", rebuilt)
+        self.assertIn("- `make test`", rebuilt)
+        self.assertIn("PR 2건 / 2 PRs · new", rebuilt)
 
     def test_github_recent_filter_keeps_old_open_and_recent_closed(self):
         stale = "2020-01-01T12:00:00Z"
@@ -191,6 +204,8 @@ class ReviewTests(unittest.TestCase):
                 labels.extend({"name": label} for label in data["labels"])
             elif "/labels?" in endpoint:
                 return [{"name": "risk:high"}]
+            elif endpoint.endswith("/contents/REVIEW.md?ref=base"):
+                return {"content": base64.b64encode("- **R-01** · rule".encode()).decode()}
             else:
                 return {**PR, "labels": labels}
             return None
@@ -203,6 +218,7 @@ class ReviewTests(unittest.TestCase):
             for _ in range(2):
                 review.github_review("demo/store", 2, "head", post=True)
         self.assertEqual(model.call_count, 1)
+        self.assertEqual(model.call_args.args[-1], "- **R-01** · rule")
         self.assertEqual(len(writes), 2)
         self.assertEqual(writes[0][1], {"labels": ["risk:high"]})
         posted = writes[1][1]
@@ -213,6 +229,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("🔴 막음 / Blocking", posted["comments"][0]["body"])
         self.assertNotIn("severity", posted["comments"][0])
         self.assertIn("🔴 RED · 72/100 · 머지 보류", posted["body"])
+        self.assertIn("REVIEW.md 사용 / Codex review · used REVIEW.md", posted["body"])
 
     def test_opt_in_merge_requires_passing_ci_and_non_red_overall(self):
         regular = {**UI_FILE, "filename": "store/orders.py"}
@@ -236,6 +253,20 @@ class ReviewTests(unittest.TestCase):
                 review.github_review("demo/store", 2, "head", post=True, merge_if_ready=True)
             self.assertEqual(any(call.kwargs.get("method") == "PUT" for call in gh.call_args_list), should_merge)
 
+    def test_auto_merge_waits_for_pending_ci(self):
+        regular = {**UI_FILE, "filename": "store/orders.py"}
+        for wait, should_merge in ((0, False), (1, True)):
+            def api(endpoint, *, method="GET", data=None, **_):
+                return {"merged": True} if endpoint.endswith("/merge") else [] if "/reviews?" in endpoint else PR
+
+            with (self.subTest(wait=wait), patch.object(review, "gh", side_effect=api) as gh,
+                  patch.object(review, "read_files", return_value=[regular]),
+                  patch.object(review, "ci_status", side_effect=["pending", "pending", "pending", "passed"]),
+                  patch.object(review.time, "sleep"), patch.object(review, "update_label"),
+                  patch.dict(review.os.environ, clear=True), contextlib.redirect_stdout(io.StringIO())):
+                review.github_review("demo/store", 2, "head", post=True, merge_if_ready=True, wait_ci=wait)
+            self.assertEqual(any(call.kwargs.get("method") == "PUT" for call in gh.call_args_list), should_merge)
+
     def test_github_stale_head_never_posts(self):
         responses = [PR, [], {**PR, "head": {"sha": "fresh"}}]
         with (patch.object(review, "gh", side_effect=responses) as api,
@@ -255,12 +286,25 @@ class ReviewTests(unittest.TestCase):
             preview = subprocess.run(setup, check=True, capture_output=True, text=True)
             self.assertIn("Mode: dry-run", preview.stdout)
             self.assertFalse((repo / ".github").exists())
+            self.assertIn("Auto-merge: not chosen", preview.stdout)
+            self.assertIn("gh secret set PR_REVIEW_OPENAI_API_KEY", preview.stdout)
+            unchosen = subprocess.run([*setup, "--apply"], capture_output=True, text=True)
+            self.assertNotEqual(unchosen.returncode, 0)
+            self.assertIn("--auto-merge on", unchosen.stderr)
+            self.assertFalse((repo / ".github").exists())
             for _ in range(2):
-                subprocess.run([*setup, "--apply"], check=True, capture_output=True)
+                subprocess.run([*setup, "--apply", "--auto-merge", "off"], check=True, capture_output=True)
             workflow = repo / ".github" / "workflows" / "pr-review-lite.yml"
             self.assertEqual(workflow.read_bytes(), (ROOT / "kit" / workflow.name).read_bytes())
+            switched = subprocess.run([*setup, "--apply", "--auto-merge", "on"], capture_output=True)
+            self.assertNotEqual(switched.returncode, 0)
+            workflow.unlink()
+            subprocess.run([*setup, "--apply", "--auto-merge", "on"], check=True, capture_output=True)
+            merging = workflow.read_text()
+            for line in ("contents: write", "timeout-minutes: 30", "--post --merge-if-ready --wait-ci 20\n"):
+                self.assertIn(line, merging)
             workflow.write_text("existing workflow")
-            result = subprocess.run([*setup, "--apply"], capture_output=True)
+            result = subprocess.run([*setup, "--apply", "--auto-merge", "off"], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(workflow.read_text(), "existing workflow")
 
@@ -283,6 +327,16 @@ class ReviewTests(unittest.TestCase):
                 for link in document.links:
                     self.assertTrue(link[1:] in document.ids if link.startswith("#")
                                     else (out / link).is_file())
+            rules = (out / "REVIEW.md").read_text()
+            self.assertIn("**R-01**", rules)
+            self.assertIn("| #2 ", rules)
+            local = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "kit" / "review.py"), "local", str(out / "tiny-store"),
+                 "--base", "main", "--head", "fix/payment-minimum",
+                 "--review-json", str(ROOT / "examples" / "payment-review.json"), "--markdown"],
+                check=True, capture_output=True, text=True).stdout
+            self.assertTrue(local.startswith("**🔴 RED · 72/100 · 머지 보류"))
+            self.assertIn("로컬 리뷰 / Local review", local)
             before = (out / "pr-payment.html").read_bytes()
             subprocess.run(args, check=True, capture_output=True)
             self.assertEqual((out / "pr-payment.html").read_bytes(), before)

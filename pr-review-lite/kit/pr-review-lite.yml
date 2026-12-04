@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   review:
+    name: pr-review-lite
     if: github.event.pull_request.base.ref == github.event.repository.default_branch && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5

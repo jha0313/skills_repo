@@ -37,7 +37,7 @@ Claude Code 플러그인으로도 된다: `/plugin marketplace add jha0313/skill
 | 스킬 | 한 줄 | 확인한 것 |
 |---|---|---|
 | [codex-review](codex-review/README.md) | 다른 회사 모델에게 리뷰를 맡기고, 돌아온 지적을 확인한 뒤에만 반영한다 | 테스트 37개(가짜 codex) |
-| [pr-review-lite](pr-review-lite/README.md) | GitHub PR을 위험도순으로 모으고 현재 커밋의 CI와 리뷰 판정을 나란히 보여 준다 | 로컬 설치와 예시 PR 두 건 |
+| [pr-review-lite](pr-review-lite/README.md) | 저장소 리뷰 규칙 REVIEW.md를 만들고, 그 규칙으로 로컬 브랜치를 리뷰하거나 GitHub Actions에 PR마다 도는 리뷰(🟢🟠🔴 표, 자동 머지 선택)를 설치한다 | 로컬 설치와 예시 PR 두 건 |
 | [skill-evaluator](skill-evaluator/README.md) | 스킬을 격리된 세션에서 돌려 사례마다 근거와 함께 채점한다 | 테스트 45개 |
 | [eval-writer](eval-writer/README.md) | 스킬의 평가 기준을 먼저 쓴다 | skill-evaluator로 검사 |
 | [skills-lint](skills-lint/README.md) | 설치된 스킬의 규격 위반·겹침·깨진 링크를 찾는다 | 테스트 34개 |
