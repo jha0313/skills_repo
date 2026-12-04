@@ -27,6 +27,14 @@ def workflow(auto_merge):
     return text.encode()
 
 
+def pr_ci(root):
+    """Workflows other than this one that run on pull requests; auto-merge waits for one of them to pass."""
+    folder = root / ".github" / "workflows"
+    found = sorted(path.name for path in folder.glob("*.y*ml") if path.is_file()
+                   and path.name != "pr-review-lite.yml" and "pull_request" in path.read_text(errors="ignore"))
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path, help="root of the Git checkout to install into")
@@ -78,8 +86,12 @@ def main():
                 dest.unlink(missing_ok=True)
             sys.exit("Setup could not write the files.")
     print("Mode:", "apply" if args.apply else "dry-run")
+    ci = pr_ci(root)
+    print("PR CI:", ", ".join(ci) if ci else "none found in .github/workflows. Auto-merge only merges after a "
+          "successful check, so with no CI it holds every PR")
     print("Auto-merge:", {"on": "on (CI passed and overall signal not red)", "off": "off"}.get(
-        args.auto_merge, "not chosen; pass --auto-merge on (recommended) or off"))
+        args.auto_merge, "not chosen; pass --auto-merge on (recommended) or off" if ci
+        else "not chosen; pass --auto-merge off (recommended until PR CI exists) or on"))
     print("Optional Codex review: gh secret set PR_REVIEW_OPENAI_API_KEY -R OWNER/REPO")
     print("  or Settings > Secrets and variables > Actions > New repository secret")
     print("Optional Actions variables: PR_REVIEW_MODEL, PR_REVIEW_LANGUAGE")

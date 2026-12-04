@@ -167,6 +167,34 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("- `make test`", rebuilt)
         self.assertIn("PR 2건 / 2 PRs · new", rebuilt)
 
+    def test_long_pr_lists_are_capped_so_rules_stay_in_reach(self):
+        files = [{**PAYMENT_FILE, "filename": f"store/payments/f{i}.py"} for i in range(50)]
+        report = review.report([{**PR, "files": files}], "fixture")
+        self.assertEqual(report.count(" · 🔴 "), review.MAX_RISKY)
+        self.assertIn("- 외 20개 경로 / 20 more paths", report)
+        self.assertIn(" 외 42개 / +42 |", report)
+
+    def test_logged_out_gh_reads_public_repository_without_login(self):
+        logged_out = subprocess.CalledProcessError(4, ["gh"], stderr=b"To get started with GitHub CLI, please run:  gh auth login")
+        pages = iter([([{"number": 1}], '<https://api.github.com/next>; rel="next"'), ([{"number": 2}], "")])
+
+        class Response(io.BytesIO):
+            def __init__(self):
+                body, link = next(pages)
+                super().__init__(json.dumps(body).encode())
+                self.headers = {"Link": link}
+
+        with patch.object(review, "command", side_effect=logged_out), \
+                patch.object(review, "urlopen", side_effect=lambda *a, **k: Response()) as opened:
+            self.assertEqual(review.gh("repos/o/r/pulls?state=open", paginate=True), [{"number": 1}, {"number": 2}])
+            self.assertEqual(opened.call_args_list[1].args[0].full_url, "https://api.github.com/next")
+            with self.assertRaises(subprocess.CalledProcessError):
+                review.gh("repos/o/r/issues/1/labels", method="POST", data={})
+        refused = review.HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
+        with patch.object(review, "command", side_effect=logged_out), patch.object(review, "urlopen", side_effect=refused):
+            with self.assertRaisesRegex(ValueError, "gh auth login"):
+                review.gh("repos/o/private/pulls/1")
+
     def test_github_recent_filter_keeps_old_open_and_recent_closed(self):
         stale = "2020-01-01T12:00:00Z"
         now = datetime.now(timezone.utc).isoformat()
@@ -288,6 +316,8 @@ class ReviewTests(unittest.TestCase):
             self.assertFalse((repo / ".github").exists())
             self.assertIn("Auto-merge: not chosen", preview.stdout)
             self.assertIn("gh secret set PR_REVIEW_OPENAI_API_KEY", preview.stdout)
+            self.assertIn("PR CI: none found", preview.stdout)
+            self.assertIn("--auto-merge off (recommended until PR CI exists)", preview.stdout)
             unchosen = subprocess.run([*setup, "--apply"], capture_output=True, text=True)
             self.assertNotEqual(unchosen.returncode, 0)
             self.assertIn("--auto-merge on", unchosen.stderr)
@@ -299,7 +329,9 @@ class ReviewTests(unittest.TestCase):
             switched = subprocess.run([*setup, "--apply", "--auto-merge", "on"], capture_output=True)
             self.assertNotEqual(switched.returncode, 0)
             workflow.unlink()
-            subprocess.run([*setup, "--apply", "--auto-merge", "on"], check=True, capture_output=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text("on:\n  pull_request:\n")
+            applied = subprocess.run([*setup, "--apply", "--auto-merge", "on"], check=True, capture_output=True, text=True)
+            self.assertIn("PR CI: ci.yml", applied.stdout)
             merging = workflow.read_text()
             for line in ("contents: write", "timeout-minutes: 30", "--post --merge-if-ready --wait-ci 20\n"):
                 self.assertIn(line, merging)

@@ -35,6 +35,8 @@ CI_LABELS = {
 }
 MAX_MODEL_BYTES = 100_000
 MAX_RULES_BYTES = 20_000
+MAX_RISKY = 30  # REVIEW.md lines for risky paths; rules stay inside the 20 KB the model reads
+MAX_LISTED = 8  # changed files shown per PR in the history table
 MARKER = "pr-review-lite"
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -406,7 +408,9 @@ def report(prs, source, previous=""):
                 entry = risky.setdefault(file["filename"], [risk["score"], signal, []])
                 entry[2].append(f"#{pr['number']}")
         description = next((line for line in (pr.get("body") or "").splitlines() if line.strip()), "")
-        paths = ", ".join(safe_md(file["filename"]) for file in pr["files"]) or "—"
+        names = [safe_md(file["filename"]) for file in pr["files"]]
+        paths = ", ".join(names[:MAX_LISTED]) + (f" 외 {len(names) - MAX_LISTED}개 / +{len(names) - MAX_LISTED}"
+                                                  if len(names) > MAX_LISTED else "") or "—"
         question = {
             "low": "변경된 화면이나 문서의 예시를 확인했나요?",
             "medium": "기존 호출 경로에서 예상 동작을 확인할 검사가 있나요?",
@@ -423,7 +427,10 @@ def report(prs, source, previous=""):
         RULES, "", kept[RULES], "", CHECKS, "", kept[CHECKS], "",
         "## 위험 경로 / Risky paths", "",
         *([f"- {safe_md(path)} · {signal} {points} · {', '.join(numbers)}"
-           for path, (points, signal, numbers) in risky.items()] or ["- 최근 PR에 MEDIUM 이상 경로 없음 / None"]),
+           for path, (points, signal, numbers) in list(risky.items())[:MAX_RISKY]]
+          or ["- 최근 PR에 MEDIUM 이상 경로 없음 / None"]),
+        *([f"- 외 {len(risky) - MAX_RISKY}개 경로 / {len(risky) - MAX_RISKY} more paths"]
+          if len(risky) > MAX_RISKY else []),
         "", "## 있었던 일 / History", "",
         "| PR | 상태 / State | 위험 / Risk | 바뀐 곳 / Files | 의도 / Intent | 물을 것 / Question |",
         "| --- | --- | --- | --- | --- | --- |", *rows,
@@ -432,17 +439,44 @@ def report(prs, source, previous=""):
     return "\n".join(lines) + "\n"
 
 
+def flatten(pages, paginate):
+    return [item for page in pages for item in (page[paginate] if isinstance(paginate, str) else page)]
+
+
+def public_get(endpoint, paginate):
+    """Read a public repository without gh login (GitHub allows 60 anonymous requests an hour)."""
+    url, pages = "https://api.github.com/" + endpoint, []
+    while url:
+        request = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": MARKER})
+        try:
+            with urlopen(request, timeout=30) as response:
+                pages.append(json.load(response))
+                link = response.headers.get("Link") or ""
+        except HTTPError as error:
+            raise ValueError(f"GitHub API without gh login failed (HTTP {error.code}). For a private repository "
+                             "or the hourly limit, run gh auth login and retry.") from error
+        except URLError as error:
+            raise ValueError("Could not reach api.github.com. Check the network, or run gh auth login.") from error
+        following = re.search(r'<([^>]+)>;\s*rel="next"', link)
+        url = following.group(1) if paginate and following else None
+    return flatten(pages, paginate) if paginate else pages[0]
+
+
 def gh(endpoint, *, paginate=False, method="GET", data=None):
     args = ["gh", "api", "--method", method, endpoint]
     if paginate:
         args += ["--paginate", "--slurp"]
     if data is not None:
         args += ["--input", "-"]
-    output = command(args, data=None if data is None else json.dumps(data).encode())
+    try:
+        output = command(args, data=None if data is None else json.dumps(data).encode())
+    except (ValueError, subprocess.CalledProcessError) as error:
+        logged_out = isinstance(error, ValueError) or b"gh auth login" in (error.stderr or b"")
+        if method != "GET" or not logged_out:
+            raise
+        return public_get(endpoint, paginate)
     result = json.loads(output) if output else None
-    if paginate:
-        return [item for page in result for item in (page[paginate] if isinstance(paginate, str) else page)]
-    return result
+    return flatten(result, paginate) if paginate else result
 
 
 def ci_status(repo, head):

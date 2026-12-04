@@ -33,17 +33,17 @@ python3 kit/review.py local out/demo/tiny-store --base main --head fix/payment-m
 
 ### `REVIEW.md` 만들기
 
-`gh`를 설치하고 `gh auth login`으로 로그인한 뒤 키트 루트에서 `OWNER/REPO`를 내 저장소로 바꿔 실행해요.
+키트 루트에서 `OWNER/REPO`를 내 저장소로 바꿔 실행해요. 공개 저장소는 `gh` 로그인 없이 읽어요(GitHub 익명 한도 시간당 60회). 비공개 저장소는 `gh`를 설치하고 `gh auth login`으로 로그인해요. 한도에 걸리면 PR마다 `python3 kit/review.py local REPO --base BASE --head HEAD --number N > pr-N.json`을 만들고 `--repo` 대신 `--local-json pr-*.json`을 줘요.
 
 ```sh
 python3 kit/review.py review-md --repo OWNER/REPO --days 30 --out REVIEW.md
 ```
 
-열린 PR 전체와 최근 30일 안에 업데이트된 닫힌 PR로 **위험 경로**와 **있었던 일** 표를 채워요. **규칙**과 **검사** 칸은 저장소를 읽고 직접(또는 Claude Code 스킬로) 채워요. 한 줄에 `- **R-01** · 경로 · 지킬 것 · 확인 방법` 하나예요. 다시 실행해도 이 두 칸은 그대로 남아요. 완성한 `REVIEW.md`를 저장소 루트에 커밋해요.
+열린 PR 전체와 최근 30일 안에 업데이트된 닫힌 PR로 **위험 경로**와 **있었던 일** 표를 채워요. 위험 경로는 30줄, PR마다 바뀐 파일은 8개까지 적고 나머지는 개수만 적어요. 규칙이 Codex가 읽는 앞 20 KB 안에 들어가게 하려는 거예요. **규칙**과 **검사** 칸은 저장소를 읽고 직접(또는 Claude Code 스킬로) 채워요. 한 줄에 `- **R-01** · 경로 · 지킬 것 · 확인 방법` 하나예요. 다시 실행해도 이 두 칸은 그대로 남아요. 완성한 `REVIEW.md`를 저장소 루트에 커밋해요.
 
 ### 내 GitHub 저장소에서 사용하기
 
-1. 자동 머지를 켤지 정해요. **켜기(추천):** CI가 통과하고 전체 판정이 🔴가 아니면 Actions가 그 커밋을 머지해요. CI가 진행 중이면 최대 20분 기다리고, 성공한 체크가 없거나 실패하면 머지하지 않아요. **끄기:** 리뷰와 라벨만 남겨요.
+1. 자동 머지를 켤지 정해요. **켜기(추천):** CI가 통과하고 전체 판정이 🔴가 아니면 Actions가 그 커밋을 머지해요. CI가 진행 중이면 최대 20분 기다리고, 성공한 체크가 없거나 실패하면 머지하지 않아요. **끄기:** 리뷰와 라벨만 남겨요. `python3 setup.py "$TARGET" --dry-run`의 `PR CI:` 줄이 `none found`이면 PR에서 도는 CI가 없어 켜도 머지되지 않으니 끄기를 추천해요.
 2. `TARGET`에 설치할 로컬 저장소의 루트 경로를 넣고 `python3 setup.py "$TARGET" --apply --auto-merge on`(또는 `off`)을 실행해요.
 3. 설치된 두 파일과 `REVIEW.md`를 커밋하고 기본 브랜치에 반영해요.
 4. 기본 브랜치를 대상으로 리뷰 준비가 된 PR을 열거나 업데이트하면 Actions가 `risk:low`, `risk:medium`, `risk:high` 중 하나를 붙이고 리뷰를 남겨요. 기존 PR에도 다시 열기, 새 커밋, 설명 수정 등 지원하는 이벤트가 필요해요.
@@ -99,17 +99,17 @@ python3 kit/review.py local out/demo/tiny-store --base main --head fix/payment-m
 
 ### Build `REVIEW.md`
 
-Install `gh`, run `gh auth login`, and run this from the kit checkout with your `OWNER/REPO`:
+Run this from the kit checkout with your `OWNER/REPO`. Public repositories are read without a `gh` login (GitHub allows 60 anonymous requests an hour). For a private repository, install `gh` and run `gh auth login`. If you hit the limit, write `python3 kit/review.py local REPO --base BASE --head HEAD --number N > pr-N.json` for each PR and pass `--local-json pr-*.json` instead of `--repo`.
 
 ```sh
 python3 kit/review.py review-md --repo OWNER/REPO --days 30 --out REVIEW.md
 ```
 
-All open PRs and closed PRs updated in the last 30 days fill **Risky paths** and **History**. Fill **Rules** and **Checks** yourself (or with the Claude Code skill) after reading the repository, one `- **R-01** · path · rule · how to check` per line. Rerunning the command keeps those two sections. Commit the finished `REVIEW.md` at the repository root.
+All open PRs and closed PRs updated in the last 30 days fill **Risky paths** and **History**. Risky paths stop at 30 lines and each PR lists up to 8 changed files, with a count for the rest, so the rules stay inside the first 20 KB that Codex reads. Fill **Rules** and **Checks** yourself (or with the Claude Code skill) after reading the repository, one `- **R-01** · path · rule · how to check` per line. Rerunning the command keeps those two sections. Commit the finished `REVIEW.md` at the repository root.
 
 ### Use it on GitHub
 
-1. Decide on auto-merge. **On (recommended):** Actions merges the head when CI passes and the overall signal is not red. It waits up to 20 minutes for pending CI and never merges on failed CI or without a confirmed success. **Off:** Actions posts the review and label only.
+1. Decide on auto-merge. **On (recommended):** Actions merges the head when CI passes and the overall signal is not red. It waits up to 20 minutes for pending CI and never merges on failed CI or without a confirmed success. **Off:** Actions posts the review and label only. If the `PR CI:` line of `python3 setup.py "$TARGET" --dry-run` says `none found`, no CI runs on pull requests, so auto-merge would never merge; choose off.
 2. Set `TARGET` to the root of your repository checkout and run `python3 setup.py "$TARGET" --apply --auto-merge on` (or `off`).
 3. Commit both installed files and `REVIEW.md`, and get them onto the default branch.
 4. Open or update a ready-for-review PR targeting the default branch. Actions applies `risk:low`, `risk:medium`, or `risk:high` and posts a comment review. Existing PRs need a supported event such as a reopen, a new commit, or a description edit.
