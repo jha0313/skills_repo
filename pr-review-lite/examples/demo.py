@@ -257,6 +257,8 @@ def main():
         (out / f"pr-{slug}.md").write_text(markdown_page(pr, case, observations), encoding="utf-8")
         print(f"PR #{pr['number']} · {pr['risk']['score']}/100 · {pr['risk']['grade']} · "
               f"{len(pr['review']['comments'])} inline comment(s)")
+    # Example hand-written rules; review-md keeps these sections and rebuilds the rest.
+    (out / "REVIEW.md").write_text((ROOT / "examples" / "REVIEW.rules.md").read_text(), encoding="utf-8")
     run(sys.executable, "-I", str(REVIEW_CLI), "review-md", "--local-json", *snapshots,
         "--out", str(out / "REVIEW.md"))
     print("\n".join(observations))
