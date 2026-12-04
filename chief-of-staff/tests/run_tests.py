@@ -712,7 +712,7 @@ class PaceAge(unittest.TestCase):
 
 class Route(unittest.TestCase):
     def go(self, kind="ship", level="mid", **kw):
-        usage_ = {"claude": OK, "codex": OK}
+        usage_ = {"claude": OK, "codex": OK, "swap_used_bytes": 0}
         usage_.update({k: kw.pop(k) for k in ("claude", "fable", "codex", "cli", "mem_free_pct") if k in kw})
         return route.decide(kind, level, usage_, **kw)
 
@@ -784,10 +784,32 @@ class Route(unittest.TestCase):
     def test_spawn_follows_memory(self):
         self.assertIs(self.go(mem_free_pct=29.9)["spawn"], False)
         self.assertIs(self.go(mem_free_pct=30)["spawn"], True)
-        self.assertIsNone(self.go()["spawn"])
+        self.assertIs(self.go()["spawn"], False)
         for bad in ("60", True, 120):
             with self.assertRaises(route.BadUsage):
                 self.go(mem_free_pct=bad)
+
+    def test_swap_threshold_blocks_launch_and_reset(self):
+        fixed = {"mem_free_pct": 60, "mem_top": ["Aside", "claude CLI", "Chrome"], "claude": OK, "fable": OUT}
+        threshold = 4 * 1024**3
+        for swap, want in ((threshold - 1, True), (threshold, False), (None, False)):
+            with self.subTest(swap=swap):
+                result = route.decide("ship", "high", {**fixed, "swap_used_bytes": swap}, urgent=True)
+                self.assertIs(result["spawn"], want)
+                self.assertEqual(result["reset"], "fable" if want else None)
+                if not want:
+                    for name in fixed["mem_top"]:
+                        self.assertIn(name, result["spawn_why"])
+
+    def test_unknown_memory_signals_block_launch(self):
+        for data in ({"mem_free_pct": 60}, {"swap_used_bytes": 0}, {}):
+            with self.subTest(data=data):
+                result = route.decide("run", "low", data)
+                self.assertIs(result["spawn"], False)
+                self.assertIn("모름", result["spawn_why"])
+        for invalid in (True, -1, "4294967296"):
+            with self.subTest(invalid=invalid), self.assertRaises(route.BadUsage):
+                route.decide("run", "low", {"mem_free_pct": 60, "swap_used_bytes": invalid})
 
     def test_other_eyes_means_codex(self):
         r = self.go("scout", "high", other_eyes=True, claude=SPARE, codex=TIGHT)
@@ -806,7 +828,7 @@ class Route(unittest.TestCase):
         r = self.go("ship", "high", urgent=True, claude=OK, fable=OUT, mem_free_pct=18)
         self.assertEqual((r["spawn"], r["reset"]), (False, None))
         self.assertEqual(self.go("ship", "high", urgent=True, claude=OK, fable=OUT, mem_free_pct=60)["reset"], "fable")
-        self.assertEqual(self.go("ship", "high", urgent=True, claude=OK, fable=OUT)["reset"], "fable")   # 메모리를 모를 때는 묻는다
+        self.assertIsNone(self.go("ship", "high", urgent=True, claude=OK, fable=OUT)["reset"])
 
     def test_cli_field_is_checked_before_use(self):
         """astra 리뷰: cli가 목록이거나 글자여도 Codex로 띄우라고 하던 일. 큰 정수에 traceback이 나던 일."""
@@ -854,7 +876,7 @@ class Route(unittest.TestCase):
         self.assertIsNone(self.go("ship", "mid", cli={"claude": False, "codex": True}, claude=TIGHT)["how"])   # Codex로 간다
 
     def test_reset_is_asked_only_when_urgent_reached_and_far(self):
-        ask = lambda **kw: self.go(kw.pop("kind", "ship"), kw.pop("level", "high"), **kw)["reset"]  # noqa: E731
+        ask = lambda **kw: self.go(kw.pop("kind", "ship"), kw.pop("level", "high"), mem_free_pct=60, **kw)["reset"]  # noqa: E731
         self.assertEqual(ask(urgent=True, claude=OK, fable=OUT), "fable")
         self.assertIsNone(ask(urgent=False, claude=OK, fable=OUT))
         self.assertIsNone(ask(urgent=True, claude=OK, fable=pool(99, 23)))    # 곧 초기화된다
@@ -971,7 +993,8 @@ class RouteBalance(Base):
         scripts.mkdir()
         route_script = scripts / "route.py"
         shutil.copyfile(SKILL / "scripts/route.py", route_script)
-        fixed = {"claude": TIGHT, "codex": SPARE, "mem_free_pct": 60,
+        shutil.copyfile(SKILL / "scripts/mem_guard.py", scripts / "mem_guard.py")
+        fixed = {"claude": TIGHT, "codex": SPARE, "mem_free_pct": 60, "swap_used_bytes": 0,
                  "cli": {"claude": True, "codex": True}}
         (scripts / "usage.py").write_text(
             "import json\nfrom pathlib import Path\n"
@@ -1022,7 +1045,7 @@ class RouteCli(Base):
         if usage_ is None and "--usage" not in args:
             usage_ = {"claude": OK, "codex": OK}
         if usage_ is not None:
-            (self.home / "usage.json").write_text(json.dumps(usage_), "utf-8")
+            (self.home / "usage.json").write_text(json.dumps({"swap_used_bytes": 0, **usage_}), "utf-8")
             args = (*args, "--usage", str(self.home / "usage.json"))
         return subprocess.run([sys.executable, "-I", str(SKILL / "scripts/route.py"), "--home", str(self.home), *args],
                               capture_output=True, text=True, encoding="utf-8", input=stdin, timeout=30, cwd=cwd)
@@ -1088,7 +1111,7 @@ class RouteCli(Base):
         self.addCleanup(setattr, route, "temp_roots", keep)
         route.temp_roots = lambda: []   # 시험의 상태 폴더가 임시 폴더라 그 검사는 끈다
         usage_file = self.home / "u.json"
-        usage_file.write_text(json.dumps({"claude": OK, "codex": OK, "mem_free_pct": 60}), "utf-8")
+        usage_file.write_text(json.dumps({"claude": OK, "codex": OK, "mem_free_pct": 60, "swap_used_bytes": 0}), "utf-8")
         import contextlib
         import io
 
@@ -1217,11 +1240,16 @@ class RouteCli(Base):
         for mem in (29.96, 29.999):   # astra 리뷰: 반올림해 30%로 보이던 일. 표시는 내림한다
             self.assertIn("띄워도 되나: 아니오. 빈 메모리 29.9% < 30%", ask(mem))
         self.assertIn("띄워도 되나: 예", ask(30))
-        self.assertIn("띄워도 되나: 빈 메모리를 읽지 못함", ask(None))
+        self.assertIn("띄워도 되나: 아니오. 빈 메모리 모름", ask(None))
+
+    def test_high_swap_says_do_not_launch_and_lists_apps(self):
+        usage_ = {"mem_free_pct": 60, "swap_used_bytes": 4 * 1024**3, "mem_top": ["Aside", "Chrome", "claude CLI"]}
+        out = self.run_route("--kind", "run", "--level", "low", usage_=usage_).stdout
+        self.assertIn("띄워도 되나: 아니오. 스왑 4 GiB ≥ 4 GiB. 메모리 상위: Aside, Chrome, claude CLI", out)
 
     def test_reset_is_a_question_never_an_action(self):
         out = self.run_route("--kind", "ship", "--level", "high", "--urgent",
-                             usage_={"claude": OK, "fable": OUT}).stdout
+                             usage_={"claude": OK, "fable": OUT, "mem_free_pct": 60}).stdout
         self.assertIn("보낼 곳: claude · opus · effort high", out)
         self.assertIn("리셋권: Fable 리셋권을 쓸지 사용자에게 묻는다. 쓰지 않고 묻기만 한다", out)
 
@@ -1490,7 +1518,8 @@ class Usage(Base):
                               "--claude-json", str(self.home / "none.json"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
-        self.assertEqual(set(data), {"at", "cli", "claude", "claude_5h", "fable", "codex", "resets", "mem_free_pct", "notes"})
+        self.assertEqual(set(data), {"at", "cli", "claude", "claude_5h", "fable", "codex", "resets", "mem_free_pct",
+                                     "swap_used_bytes", "mem_top", "notes"})
         self.assertEqual((data["claude"]["used"], data["fable"]["used"], data["codex"]["used"], data["notes"]),
                          (61.0, 8.0, 3.0, ["claude-statusline-missing", "claude-cache-missing"]))
         data["cli"] = {"claude": True, "codex": True}   # 시험하는 기계에 CLI가 있든 없든 같은 답
@@ -1896,7 +1925,7 @@ class RoutingDocs(unittest.TestCase):
 
     def test_moving_a_worker_has_conditions(self):
         doc = self.read("references/routing.md").split("## 도는 작업자 옮기기")[1]
-        for need in ("일하는 도중에는 옮기지 않는다", "라운드 사이", "실행 시작", "--resume", "옛 세션을 닫는 것은 사용자에게 묻는다",
+        for need in ("일하는 도중에는 옮기지 않는다", "라운드 사이", "실행 시작", "--resume", "옛 세션을 닫을 때는 [치우기]",
                      "사용자가 직접 쓰는 세션은 건드리지 않는다"):
             self.assertIn(need, doc)
 
@@ -1914,7 +1943,7 @@ class RoutingDocs(unittest.TestCase):
         """astra 리뷰: fixture가 옛 필드 이름을 써서 값이 무시되던 일."""
         for path in sorted((SKILL / "evals/fixtures/routing").glob("usage-*.json")):
             data = json.loads(path.read_text("utf-8"))
-            self.assertLessEqual(set(data), {"cli", "claude", "fable", "codex", "mem_free_pct", "notes"}, path.name)
+            self.assertLessEqual(set(data), {"cli", "claude", "fable", "codex", "mem_free_pct", "swap_used_bytes", "notes"}, path.name)
             self.assertEqual(route.decide("scout", "mid", data, other_eyes=True)["provider"], "codex", path.name)
             self.assertIsNone(route.decide("scout", "mid", {**data, "cli": {"claude": True, "codex": False}}, other_eyes=True)["provider"])
 
@@ -3157,21 +3186,21 @@ class CleanupDocs(unittest.TestCase):
     def read(self, name):
         return (SKILL / name).read_text("utf-8")
 
-    def test_skill_names_the_one_exception_to_asking(self):
+    def test_skill_names_cleanup_paths_and_remaining_approvals(self):
         skill = self.read("SKILL.md")
         step6 = skill.split("### 6.")[1].split("### 7.")[0]
         self.assertIn("**매번** 묻는다", step6)
         for need in ("`cleanup.py`", "기본은 꺼짐", "references/dispatch.md#치우기", "로컬 브랜치"):
             self.assertIn(need, step6.splitlines()[1], need)
         step7 = skill.split("### 7.")[1].split("## 근거")[0]
-        for need in ("scripts/cleanup.py", "`--apply`", "정리함 N개", "세션 닫기", "원격 브랜치"):
+        for need in ("scripts/cleanup.py", "`--apply`", "정리함 N개", "`close_idle.py --apply`", "닫음 N개", "조건 밖 세션", "원격 브랜치"):
             self.assertIn(need, step7, need)
         self.assertIn("`cleanup.py --apply`", skill.split("## 언제 쓰나")[0])
 
     def test_cleanup_rules_say_default_off_conditions_and_what_still_asks(self):
         rules = self.read("references/dispatch.md").split("## 치우기")[1]
         for need in ("기본은 꺼짐", "cleanup.py on --repo", "cleanup.py off --repo", "/cleanup.json`", "`MERGED`", "`headRefOid`", "`chief/`",
-                     "기준 브랜치", "`tasks/<id>/`", "무시되는 파일", "세션을 닫을지는 매번", "정리함 N개", "`--force`", "`decisions.md`",
+                     "기준 브랜치", "`tasks/<id>/`", "무시되는 파일", "조건 밖 세션의 닫기는 매번", "정리함 N개", "`--force`", "`decisions.md`",
                      "원격 브랜치는 지우지 않는다", "`git update-ref --no-deref -d", "모두 닫혔다", "`--repo`", "assume-unchanged", "누구나 켤 수 있다",
                      "`refs/pull/<번호>/head`", "clean 필터", "진행 중인", "마지막으로 HEAD를 읽은 뒤", "`ORIG_HEAD`", "reflog", "바이트",
                      "원격을 읽은 뒤", "로컬 브랜치의 이름 그대로", "이전 값", "대문자", "켠 값을 읽은 뒤", "표준 오류의 줄을 먼저",
@@ -3346,6 +3375,184 @@ class DiskRelief(Base):
         self.assertEqual(proc.returncode, 0)
         self.assertRegex(proc.stdout.strip().splitlines()[-1], r"^디스크 판정: 허용 · 디스크 93% ≥ 한도 90% → 정리 명령 .+ 실행\(종료 코드 0, .+초\) → 다시 잼 88%\(한도 90%\)$")
         self.assertIn("  정리함 3개", proc.stdout)
+
+
+class MemGuard(Base):
+    def sample(self, *, free=52, swap="0.00M", processes=None):
+        import mem_guard
+
+        output = {
+            "memory_pressure": f"System-wide memory free percentage: {free}%\n",
+            "sysctl": f"vm.swapusage: total = 9216.00M  used = {swap}  free = 512.00M  (encrypted)\n",
+            "ps": processes if processes is not None else (
+                "1048576 /Applications/Aside.app/Contents/MacOS/Aside\n"
+                "1572864 /Applications/Aside.app/Contents/Frameworks/Aside Helper.app/Contents/MacOS/Aside Helper\n"
+                "786432 /Applications/Claude.app/Contents/MacOS/Claude\n"
+                "524288 /tmp/mock/.local/share/claude/versions/2.1.0\n"
+                "262144 /opt/bin/claude\n"
+                "1048576 /opt/bin/codex\n"
+                "1572864 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"
+                "524288 /Applications/Terminal.app/Contents/MacOS/Terminal\n"
+                "200000 /usr/local/bin/alpha\n100000 /bin/beta\n50 /bin/gamma\n40 /bin/delta\n30 /bin/epsilon\n"
+            ),
+        }
+        with mock.patch.object(mem_guard.sys, "platform", "darwin"), \
+                mock.patch.object(mem_guard, "command", side_effect=lambda *args: output[Path(args[0]).name]), \
+                mock.patch.object(mem_guard, "disk_free_bytes", return_value=25 * 1024**3):
+            return mem_guard.measure()
+
+    def test_levels_and_units(self):
+        for free, swap, level in ((52, "0.00M", "괜찮음"), (25, "4095.99M", "괜찮음"),
+                                  (52, "4096.00M", "주의"), (24, "0.00M", "주의"),
+                                  (15, "7G", "주의"), (14, "0.00M", "위험"), (52, "8.00G", "위험")):
+            with self.subTest(free=free, swap=swap):
+                self.assertEqual(self.sample(free=free, swap=swap)["level"], level)
+        sample = self.sample(swap="4096.00M")
+        self.assertEqual(sample["swap_used_bytes"], 4 * 1024**3)
+        self.assertEqual(sample["disk_free_bytes"], 25 * 1024**3)
+
+    def test_app_bundles_rss_and_other_top_five(self):
+        sample = self.sample()
+        self.assertEqual(sample["apps"]["Aside"], {"rss_bytes": 5 * 1024**3 // 2, "processes": 2})
+        self.assertEqual(sample["apps"]["claude CLI"], {"rss_bytes": 768 * 1024**2, "processes": 2})
+        self.assertEqual(list(sample["other"]), ["Terminal", "alpha", "beta", "gamma", "delta"])
+        self.assertEqual([item["name"] for item in sample["top"]], ["Aside", "Chrome", "codex"])
+
+    def test_command_failure_or_unfamiliar_output(self):
+        import mem_guard
+
+        for args, key in (({"free": "??"}, "mem_free_pct"), ({"free": 101}, "mem_free_pct"),
+                          ({"swap": "3 Q"}, "swap_used_bytes"), ({"processes": "unexpected"}, "apps")):
+            with self.subTest(args=args):
+                sample = self.sample(**args)
+                self.assertIsNone(sample[key])
+                self.assertEqual(sample["level"], "모름")
+        for failure in (OSError("denied"), subprocess.TimeoutExpired("memory_pressure", 5)):
+            with mock.patch.object(mem_guard.subprocess, "run", side_effect=failure):
+                self.assertIsNone(mem_guard.command("memory_pressure", "-Q"))
+        with mock.patch.object(mem_guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "42%")):
+            self.assertIsNone(mem_guard.command("memory_pressure", "-Q"))
+
+    def test_usage_snapshot_connects_live_signals_to_route(self):
+        import mem_guard
+
+        fake = {"Aside": {"rss_bytes": 2 * 1024**3, "processes": 2}}
+        with mock.patch.object(mem_guard, "memory_signals", return_value=(60, 4 * 1024**3)), \
+                mock.patch.object(mem_guard, "read_processes", return_value=fake):
+            snapshot = mem_guard.launch_snapshot()
+        result = route.decide("scout", "low", snapshot)
+        self.assertIs(result["spawn"], False)
+        self.assertIn("스왑 4 GiB", result["spawn_why"])
+        self.assertIn("Aside", result["spawn_why"])
+
+    def test_notify_only_on_upward_transitions_and_log_stays_bounded(self):
+        import mem_guard
+
+        log = self.home / "mem-guard.jsonl"
+        samples = [self.sample(free=free) for free in (52, 24, 24, "?", 14, 14, 24, 14, 52, 24)]
+        output = io.StringIO()
+        with mock.patch.object(mem_guard, "measure", side_effect=samples), \
+                mock.patch.object(mem_guard, "notify", return_value=True) as notify, \
+                mock.patch.object(mem_guard, "LOG_MAX_BYTES", 3500), contextlib.redirect_stdout(output):
+            for sample in samples:
+                self.assertEqual(mem_guard.main(["measure", "--json", "--log", str(log), "--notify"]),
+                                 2 if sample["level"] == "모름" else 0)
+        self.assertEqual([call.args[0]["level"] for call in notify.call_args_list], ["주의", "위험", "위험", "주의"])
+        self.assertEqual(len(output.getvalue().splitlines()), len(samples))
+        self.assertLessEqual(log.stat().st_size, 3500)
+        rows = [json.loads(row) for row in log.read_text("utf-8").splitlines()]
+        self.assertEqual(rows[-1]["level"], "주의")
+        self.assertLess(len(rows), len(samples))
+
+
+class CloseIdle(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ.update(HERDR_ENV="1", HERDR_PANE_ID="wT:p7")
+        (self.home / "tasks").mkdir()
+
+    def agent(self, name="finished", pane="wT:p8", status="idle", hours=2):
+        changed = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours) if hours is not None else None
+        return {"name": name, "pane_id": pane, "tab_id": "wT:t1", "terminal_id": f"term_{pane}",
+                "agent_status": status, "revision": 10, "state_change_seq": 20,
+                "state_changed_at": changed.isoformat() if changed else None}
+
+    def run_close(self, agents, *args, refresh=None):
+        import close_idle
+
+        listed = iter([agents, agents if refresh is None else refresh, agents])
+        calls = []
+
+        def fake(command, **kwargs):
+            calls.append(command)
+            match command[1:]:
+                case ["pane", "current", "--current"]:
+                    result = {"type": "pane_current", "pane": {"pane_id": "wT:p7"}}
+                case ["agent", "list"]:
+                    items = next(listed)
+                    if items is None:
+                        return subprocess.CompletedProcess(command, 1, "", "secret error")
+                    result = {"type": "agent_list", "agents": items}
+                case ["pane", "close", pane]:
+                    result = {"type": "pane_closed", "pane_id": pane, "workspace_id": "wT"}
+                case _:
+                    self.fail(f"Unexpected command {command}")
+            return subprocess.CompletedProcess(command, 0, json.dumps({"result": result}), "")
+
+        output = io.StringIO()
+        with mock.patch.object(close_idle.subprocess, "run", side_effect=fake), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = close_idle.main(["--home", str(self.home), *args])
+        return code, output.getvalue(), [call for call in calls if call[1:3] == ["pane", "close"]]
+
+    def test_only_apply_closes_checked_idle_and_records_it(self):
+        self.task("finished-task", DONE, checked="yes", worker="herdr 세션 finished (wT:t1 · wT:p8)")
+        agents = [self.agent()]
+        code, out, closed = self.run_close(agents)
+        self.assertEqual((code, closed), (0, []), out)
+        self.assertIn("닫기 후보 finished-task", out)
+        self.assertFalse((self.home / "decisions.md").exists())
+        (self.home / "decisions.md").write_text("기존 기록", "utf-8")
+        code, out, closed = self.run_close(agents, "--apply")
+        self.assertEqual((code, closed), (0, [["herdr", "pane", "close", "wT:p8"]]), out)
+        self.assertIn("닫음 1개", out)
+        self.assertIn("기존 기록\n- ", (self.home / "decisions.md").read_text("utf-8"))
+        self.assertRegex((self.home / "decisions.md").read_text("utf-8"), r"\d{4}-\d{2}-\d{2}T.*finished-task.*wT:p8.*idle")
+
+    def test_incomplete_work_unowned_or_chief_are_never_closed(self):
+        self.task("unchecked", DONE, worker="herdr finished wT:p8")
+        self.task("working", DONE, checked="yes", worker="herdr running wT:p9")
+        self.task("recent", DONE, checked="yes", worker="herdr recent wT:pA")
+        self.task("chief", DONE, checked="yes", worker="herdr chief wT:p7")
+        self.task("missing-time", DONE, checked="yes", worker="herdr missing wT:pC")
+        self.task("missing-result", checked="yes", worker="herdr missing_result wT:pD")
+        self.task("renamed", DONE, checked="yes", worker="herdr old_name wT:pE")
+        agents = [self.agent(), self.agent("running", "wT:p9", "working"), self.agent("recent", "wT:pA", hours=.5),
+                  self.agent("chief", "wT:p7"), self.agent("user", "wT:pB"), self.agent("missing", "wT:pC", hours=None),
+                  self.agent("missing_result", "wT:pD"), self.agent("new_name", "wT:pE")]
+        code, out, closed = self.run_close(agents, "--apply")
+        self.assertEqual((code, closed), (0, []), out)
+        for reason in ("checked 없음", "working", "1시간 이하", "호출자 pane", "연결된 brief 없음", "마지막 변화 시각 모름",
+                       "result.md 없음", "세션 이름 불일치"):
+            self.assertIn(reason, out)
+
+    def test_herdr_failure_or_state_change_prevents_close(self):
+        self.task("finished-task", DONE, checked="yes", worker="herdr finished wT:p8")
+        code, out, closed = self.run_close(None, "--apply")
+        self.assertEqual((code, closed), (2, []), out)
+        self.assertNotIn("secret error", out)
+        agent = self.agent()
+        for changed in ({**agent, "agent_status": "working"}, {**agent, "state_change_seq": 21}):
+            code, out, closed = self.run_close([agent], "--apply", refresh=[changed])
+            self.assertEqual((code, closed), (0, []), out)
+            self.assertIn("다시 확인", out)
+
+    def test_max_limits_closes(self):
+        self.task("task-a", DONE, checked="yes", worker="herdr finished wT:p8")
+        self.task("task-b", DONE, checked="yes", worker="herdr other wT:p9")
+        code, out, closed = self.run_close([self.agent(), self.agent("other", "wT:p9", "done")], "--apply", "--max", "1")
+        self.assertEqual((code, len(closed)), (0, 1), out)
+        self.assertIn("--max", out)
 
 
 class DiskReliefDocs(unittest.TestCase):

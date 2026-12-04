@@ -30,6 +30,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mem_guard
+
 WEEK_H = 168
 WEEK_MIN = 7 * 1440  # 이 길이의 창만 주간으로 본다
 SCAN_FILES, SCAN_BYTES, CHUNK = 40, 16_000_000, 1_000_000
@@ -467,19 +471,6 @@ def line(data):
     return " | ".join(parts) + f" (잰 시각 {at:%H:%M})"
 
 
-def mem_free_pct():
-    """빈 메모리 %. macOS는 memory_pressure, Linux는 /proc/meminfo."""
-    try:
-        if sys.platform == "darwin":
-            out = subprocess.run(["memory_pressure"], capture_output=True, text=True, timeout=20).stdout
-            m = re.search(r"free percentage:\s*(\d+)%", out)
-            return int(m[1]) if m else None
-        info = dict(re.findall(r"^(\w+):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M))
-        return int(info["MemAvailable"]) * 100 / int(info["MemTotal"])  # 반올림하면 문턱 바로 아래가 넘어간다
-    except (OSError, KeyError, ValueError, ZeroDivisionError, subprocess.SubprocessError):
-        return None
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Claude·Codex 주간 사용량과 빈 메모리를 JSON으로 낸다.")
     source = parser.add_mutually_exclusive_group()
@@ -543,10 +534,9 @@ def main(argv=None):
         "cli": {"claude": shutil.which("claude") is not None, "codex": shutil.which("codex") is not None},
         "claude": claude, "claude_5h": local["five_hour"], "fable": fable, "codex": codex,
         "resets": {"claude": claude_resets(config, now), "codex": codex_resets},
-        "mem_free_pct": mem_free_pct(),
         "notes": notes,
     }
-    print(line(data) if args.line else json.dumps(data, ensure_ascii=False))
+    print(line(data) if args.line else json.dumps({**data, **mem_guard.launch_snapshot()}, ensure_ascii=False))
     return 0
 
 

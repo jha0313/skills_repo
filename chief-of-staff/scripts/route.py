@@ -29,6 +29,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mem_guard
+
 OUT = 97          # 이만큼 썼으면 닿은 것으로 본다(%)
 TIGHT_USED = 85   # 속도와 상관없이 아낀다(%)
 SPARE_AT_RESET = 70  # 지금 속도로 초기화 때 이만큼도 못 쓰면 남는다(%)
@@ -39,7 +43,7 @@ STALE_H = 24      # 이보다 오래된 값은 믿지 않는다(닿은 값은 �
 WEEK_H = 168
 MAX_WINDOW_H = 192  # 주간 창이라 할 수 있는 가장 긴 길이
 SNAPSHOT_MAX_MIN = 60  # usage.py를 돌린 지 이보다 오래됐으면 다시 읽게 한다
-MEM_MIN_FREE = 30  # 빈 메모리가 이보다 낮으면 새 작업자를 띄우지 않는다(%)
+MEM_MIN_FREE = mem_guard.LAUNCH_MIN_FREE
 
 KINDS, LEVELS = ("ship", "run", "scout"), ("high", "mid", "low")
 BASE = {  # level → provider → kind → (별칭 또는 routing.json 모델 칸, effort)
@@ -155,6 +159,28 @@ def headroom(state, pool):
     return rank, 100 - projected, 100 - used, -(left if left is not None else MAX_WINDOW_H)
 
 
+def launch_memory(usage):
+    mem = number(usage.get("mem_free_pct"), "mem_free_pct", 0, 100)
+    swap = usage.get("swap_used_bytes")
+    if swap is not None and (type(swap) is not int or swap < 0 or swap > 1024**5):
+        raise BadUsage("swap_used_bytes가 범위 안의 정수 바이트가 아님")
+    top = usage.get("mem_top", [])
+    if not isinstance(top, list) or len(top) > 3 or any(
+            not isinstance(name, str) or not name.isprintable() or len(name) > 80 for name in top):
+        raise BadUsage("mem_top이 앱 이름 목록이 아님")
+    free_text = "빈 메모리 모름" if mem is None else f"빈 메모리 {math.floor(mem * 10) / 10:g}%"
+    swap_text = "스왑 모름" if swap is None else f"스왑 {swap * 100 // mem_guard.GIB / 100:g} GiB"
+    reasons = []
+    if mem is None or mem < MEM_MIN_FREE:
+        reasons.append(free_text if mem is None else f"{free_text} < {MEM_MIN_FREE}%")
+    if swap is None or swap >= mem_guard.WARN_SWAP:
+        reasons.append(swap_text if swap is None else f"{swap_text} ≥ {mem_guard.WARN_SWAP // mem_guard.GIB} GiB")
+    if reasons:
+        biggest = ", ".join(top) or "모름"
+        return False, f"{' · '.join(reasons)}. 메모리 상위: {biggest}. 끝난 작업 세션을 확인하거나 기다린다"
+    return True, f"{free_text} · {swap_text}"
+
+
 def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elapsed_h=0.0, not_model=None, config=None, built_by="claude"):
     """→ {"provider", "model", "effort", "role", "why", "state", "detail", "reset", "spawn", "spawn_why", "how"}."""
     if not isinstance(usage, dict):
@@ -162,7 +188,7 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
     levels = routing_config({} if config is None else config)
     config = {} if config is None else config
     pools = {k: clean(usage.get(k), k, elapsed_h) for k in NAME}
-    mem = number(usage.get("mem_free_pct"), "mem_free_pct", 0, 100)
+    memory_ok, memory_why = launch_memory(usage)
     cli = usage.get("cli", {})  # 없는 것과 null은 다르다. 적었으면 형이 맞아야 한다
     if not isinstance(cli, dict):
         raise BadUsage("cli가 객체가 아님")
@@ -209,12 +235,8 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
     def out(provider, model=None, effort=None, role=None, ask_reset=True):
         if provider is None:
             spawn, spawn_why = False, "보낼 곳이 없다"
-        elif mem is None:
-            spawn, spawn_why = None, "빈 메모리를 읽지 못함. 직접 보고 정한다"
-        elif mem < MEM_MIN_FREE:  # 표시는 내림한다. 올림하면 문턱과 같아 보인다
-            spawn, spawn_why = False, f"빈 메모리 {math.floor(mem * 10) / 10:g}% < {MEM_MIN_FREE}%. 끝난 세션을 닫을지 묻거나 기다린다"
         else:
-            spawn, spawn_why = True, f"빈 메모리 {math.floor(mem * 10) / 10:g}%"
+            spawn, spawn_why = memory_ok, memory_why
         reset = reset_advice(level, urgent, state, pools, provider, role, have)
         if reset == "fable" and not_model == "fable":  # 쓰지 않을 모델의 한도를 채울 까닭이 없다
             reset = None
@@ -222,7 +244,7 @@ def decide(kind, level, usage, other_eyes=False, urgent=False, without=(), elaps
                 "state": state, "detail": detail, "candidates": candidates, "spawn": spawn, "spawn_why": spawn_why,
                 "how": "subagent" if provider == "claude" and claude_cli is False else None,
                 # 메모리 때문에 못 띄울 때는 리셋해도 소용없다. 다시 잰 뒤에 판단한다
-                "reset": reset if ask_reset and not (mem is not None and mem < MEM_MIN_FREE) else None}
+                "reset": reset if ask_reset and memory_ok else None}
         if kind == "ship" and level == "high" and provider and not other_eyes:
             result["review"] = decide("scout", "high", usage, other_eyes=True, without=without,
                                       elapsed_h=elapsed_h, config=config, built_by=provider)
@@ -322,7 +344,7 @@ def render(result, args, preview):
             line += " · 구현 결과를 받은 뒤 사용량을 다시 읽고 별도 scout로 띄운다"
         lines.append(line)
     lines.append("한도: " + " · ".join(f"{NAME[k]} {WORD[result['state'][k]]}" for k in NAME))
-    yes = {True: "예. ", False: "아니오. ", None: ""}[result["spawn"]]
+    yes = "예. " if result["spawn"] else "아니오. "
     lines.append(f"띄워도 되나: {yes}{result['spawn_why']}")
     if result["reset"]:
         what = "Fable 리셋권" if result["reset"] == "fable" else "주간 리셋권"
@@ -461,6 +483,8 @@ def main(argv=None):
         if not blocked and args.task and args.kind != "scout" and not args.workspace:
             blocked = "--workspace <작업 공간>을 줘야 Codex 작업자의 쓰기 범위에 brief가 없는지 볼 수 있다. 붙여서 다시 돌린다"
         if blocked:  # 승인 원문과 checked가 든 brief는 작업자가 쓸 수 없는 곳에 있어야 한다
+            if not result["spawn"]:
+                blocked = f"{result['spawn_why']} · {blocked}"
             result.update(spawn=False, spawn_why=blocked, reset=None)
     out_dir = str(home / "tasks" / args.task / "out") if args.task else "<상태>/tasks/<id>/out"
     launch_args = launch(result, args.kind, out_dir)

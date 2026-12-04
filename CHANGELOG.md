@@ -2,6 +2,8 @@
 
 ## 미정 — chief-of-staff 0.3
 
+- `chief-of-staff` 0.3.3 — `mem_guard.py measure`로 macOS 빈 메모리·스왑·Data 여유와 앱별 RSS를 읽는다. 단계가 주의 이상으로 오를 때만 알림을 요청하고, 선택 로그는 1 MiB로 제한한다. 선택 LaunchAgent 예시를 추가했다. 라우터는 빈 메모리 30% 미만, 스왑 4 GiB 이상, 모르는 메모리 지표가 있으면 띄우기를 보류한다. `close_idle.py`는 기본이 목록 조회이며, `--apply`로 확인된 Herdr 작업 중 마지막 상태 변화 뒤 1시간을 넘긴 세션만 닫고 기록한다. Herdr에 변화 시각이 없으면 남긴다.
+
 - `chief-of-staff` 0.3.2 — 디스크가 찼을 때: `scripts/disk_relief.py`가 새 작업 공간·세션을 만들기 전에 상태 폴더 볼륨의 사용률(쓴 것 ÷ (쓴 것 + 남은 것))을 재고, 한도(상태 폴더의 `disk.json`, 없으면 90%) 이상이면 사용자가 켜 둔 정리 명령을 `--apply`에서 한 번 돌린 뒤 다시 잰다. 한도 아래면 허용(종료 코드 0), 아니면 보류(1), 잴 수 없거나 설정이 깨졌으면 모름(2)이다. 정리 명령은 기본은 꺼짐이며 상태 폴더의 `disk-relief.json`(`command` 인자 목록, 켜라는 말 `said`, `timeout_s`)에서만 읽는다. 없으면 아무것도 돌리지 않고 보류로 멈춘다. 셸을 거치지 않고, 실패하거나 시간이 넘어도 다시 돌리지 않는다. 이 스크립트는 스스로 아무것도 지우지 않는다. 시험은 가짜 측정값과 가짜 명령으로 돌린다(eval 미실행).
 
 - `chief-of-staff` — Artifact는 글보다 그림: `references/artifact-visual.md`(내용별 모양 표, 문단·섹션 한도). `artifact_decisions.py check`와 게시 훅은 호스트 테마 설정에 `visual`이 있을 때만 섹션마다 보이는 문단 수·문장 수·시각 요소(`svg`·`table`·`canvas`·`pre.mermaid`·`data-visual`) 유무·그림당 글자 수와 첫 화면 그림을 검사하고, 어긴 섹션마다 한 줄로 알린다. 접힌 `details`·결정 키트·라벨·주석 줄은 세지 않는다. 쪽 단위 예외 `<meta name="chief:visual" content="off · 까닭">`은 까닭이 필요하고 check 출력에 꺼짐을 알린다. 설정이 없으면 동작은 그대로다(기본 꺼짐). 회귀 테스트 8개.
