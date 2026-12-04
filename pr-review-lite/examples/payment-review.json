@@ -1,0 +1,17 @@
+{
+  "intent": "소액 주문을 받을 수 있도록 최소 결제 금액을 $5.00에서 $1.00으로 낮춥니다.",
+  "architecture": "POST /checkout이 charge_status()로 금액을 판정합니다. 기준 비교가 바뀌면 이 경로의 결제 승인 여부와 응답 코드가 함께 달라집니다.",
+  "assessments": {
+    "intent": {"grade": "red", "reason_ko": "설명과 달리 정확히 $1.00인 주문이 거절돼요.", "reason_en": "Rejects exactly $1.00, contrary to the description."},
+    "architecture": {"grade": "green", "reason_ko": "기존 최소 결제 판정 함수에서 처리해요.", "reason_en": "Uses the existing minimum-charge function."},
+    "tests": {"grade": "orange", "reason_ko": "$1.00 경계값 테스트가 필요해요.", "reason_en": "Add a test for the $1.00 boundary."}
+  },
+  "comments": [
+    {
+      "path": "store/payments/charge.py",
+      "line": 6,
+      "severity": "blocking",
+      "body": "회귀 · <= 때문에 정확히 $1.00인 주문도 거절됩니다. 기존의 최소 금액 포함 조건인 <를 유지하고 99·100·101센트 경계값을 검사해 주세요."
+    }
+  ]
+}

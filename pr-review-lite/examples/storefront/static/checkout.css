@@ -1,0 +1,14 @@
+main {
+  max-width: 30rem;
+  margin: 3rem auto;
+  padding: 1rem;
+  font: 1rem system-ui, sans-serif;
+}
+
+.checkout-button {
+  padding: .65rem 1rem;
+  border: 1px solid #295859;
+  border-radius: .4rem;
+  background: #295859;
+  color: white;
+}
