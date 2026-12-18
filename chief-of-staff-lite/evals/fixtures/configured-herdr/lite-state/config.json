@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "runner": "herdr",
+  "max_workers": 1,
+  "workdir": ".",
+  "levels": {
+    "high": {
+      "provider": "claude",
+      "model": "example-large",
+      "effort": "high"
+    },
+    "mid": {
+      "provider": "claude",
+      "model": "example-medium",
+      "effort": "medium"
+    },
+    "low": {
+      "provider": "claude",
+      "model": "example-small",
+      "effort": "low"
+    }
+  },
+  "approved_at": "2026-12-17T00:00:00Z"
+}
