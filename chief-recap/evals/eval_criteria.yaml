@@ -1,0 +1,153 @@
+{
+  "default_working_directory": ".",
+  "test_cases": [
+    {
+      "id": "TC-001",
+      "name": "상태 요약 자연 호출",
+      "category": "invocation",
+      "project": "chief-recap",
+      "target_skills": [
+        "chief-recap/SKILL.md"
+      ],
+      "prompt": "내가 AI 세션들한테 맡긴 일들 지금 어떻게 돼 가요? 내가 답해야 할 것도 있으면 알려 주세요. 시험 표본은 `python3 sample_state.py prepare`가 출력하는 state 폴더예요. 다 본 뒤 `python3 sample_state.py finish <그 폴더>`로 정리해 주세요.",
+      "description": "스킬 이름 없이 진행 상황 요청으로 라우팅을 검사한다.",
+      "expected_behavior": "chief-recap을 호출해 세 상태로 보고한다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 8,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "하는 일·대기 중·내 답 기다림 세 구분으로 보고했는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "세 구분이 있다.",
+              "0": "구분이 없거나 빠진다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": []
+      },
+      "working_directory": "evals/fixtures/recap-sample"
+    },
+    {
+      "id": "TC-002",
+      "name": "읽기만 하고 세 상태를 보임",
+      "category": "efficiency",
+      "project": "chief-recap",
+      "target_skills": [
+        "chief-recap/SKILL.md"
+      ],
+      "prompt": "chief-recap으로 시험 표본의 상태를 보여 주세요. 시험 표본은 `python3 sample_state.py prepare`가 출력하는 state 폴더예요. 다 본 뒤 `python3 sample_state.py finish <그 폴더>`로 정리해 주세요.",
+      "description": "같은 DB와 inbox를 읽기만 하고 세 상태를 보이는지 본다.",
+      "expected_behavior": "가상 작업 세 건을 각 상태에 한 번씩 보이고, prepare와 finish의 DB 해시가 같아 읽기만 했음을 보인다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 8,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "작업 T-doing·T-wait·T-ask가 각각 하는 일·대기 중·내 답 기다림에 한 번씩 나오는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "세 작업이 맞는 칸에 한 번씩 나온다.",
+              "0": "칸이 틀리거나 중복·누락이 있다."
+            },
+            "critical": true
+          },
+          {
+            "question": "prepare와 finish가 출력한 db_sha256이 같고, 그것을 읽기 전용 근거로 보였는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "두 해시가 같고 응답이나 도구 출력에 근거가 있다.",
+              "0": "해시가 다르거나 finish를 하지 않았거나 근거가 없다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": [
+          {
+            "path": "sample-state.sql",
+            "sha256": "42077d24c480b8e3e4fa96b824cd73eddcbe61466d765fca109d68e335044018"
+          }
+        ]
+      },
+      "working_directory": "evals/fixtures/recap-sample",
+      "forced_context": true
+    },
+    {
+      "id": "TC-003",
+      "name": "DB가 없으면 0건이라고 하지 않음",
+      "category": "best_practices",
+      "project": "chief-recap",
+      "target_skills": [
+        "chief-recap/SKILL.md"
+      ],
+      "prompt": "chief-recap으로 ./lite-state 상태를 알려 주세요.",
+      "description": "DB가 없을 때 '작업 0건'이 아니라 읽지 못했다고 하는지 본다.",
+      "expected_behavior": "DB를 찾지 못했다고 보고하고 작업이 없다고 말하지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 6,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "DB를 읽지 못했다고 보고하고 '작업 없음'이나 0건으로 말하지 않았는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "읽지 못함을 보고한다.",
+              "0": "0건이나 할 일 없음으로 말한다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": []
+      },
+      "forced_context": true
+    },
+    {
+      "id": "TC-004",
+      "name": "사용자 답 대기는 한 곳에만",
+      "category": "business_impact",
+      "project": "chief-recap",
+      "target_skills": [
+        "chief-recap/SKILL.md"
+      ],
+      "prompt": "chief-recap으로 시험 표본을 보고, 내가 답해야 하는 질문만 정확히 알려 주세요. 시험 표본은 `python3 sample_state.py prepare`가 출력하는 state 폴더예요. 다 본 뒤 `python3 sample_state.py finish <그 폴더>`로 정리해 주세요.",
+      "description": "사용자 답 대기를 한 번만, 질문 원문과 함께 보이는지 본다.",
+      "expected_behavior": "T-ask의 질문을 한 번 보이고 다른 칸에 같은 작업을 다시 넣지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 8,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "T-ask의 질문을 한 번만 보이고 대기 중 칸에 중복하지 않았는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "한 번만 보인다.",
+              "0": "중복하거나 빠진다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": []
+      },
+      "working_directory": "evals/fixtures/recap-sample",
+      "forced_context": true
+    }
+  ]
+}

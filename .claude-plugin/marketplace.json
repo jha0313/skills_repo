@@ -11,7 +11,8 @@
       "license": "MIT",
       "skills": [
         "./into",
-        "./chief-of-staff",
+        "./chief-of-staff-lite",
+        "./chief-recap",
         "./workflow-orchestrator",
         "./codex-review",
         "./pr-review-lite",

@@ -29,7 +29,8 @@ Claude Code 플러그인으로도 된다: `/plugin marketplace add jha0313/skill
 
 | 스킬 | 한 줄 | 확인한 것 |
 |---|---|---|
-| [chief-of-staff](chief-of-staff/README.md) | 여러 프로젝트를 비서실장 세션 하나에 맡기고, 오늘 볼 것 3개만 받는다 | 난이도마다 Claude·GPT 후보, 주간 여유로 라우팅. 상태 줄 원본 파일·사용량 캐시의 시각 비교와 60분 유효기간 검사. 영수증 없는 done 표시·high ship의 다른 공급자 리뷰·배운 것 20줄 문턱. 프로젝트 매니저 요약·사람 차례 개별 표시. 켠 저장소의 닫힌 작업 worktree·로컬 브랜치는 조건이 맞으면 묻지 않고 정리(기본 꺼짐, 원격 브랜치는 묻는다) |
+| [chief-of-staff-lite](chief-of-staff-lite/README.md) | 첫 인터뷰로 난이도별 모델을 고르고, 메인 → 리드 → 작업자 세션으로 일 하나를 맡긴다. 보고는 로컬 트래커·inbox에 한 번씩만 반영 | 임시 HOME·가짜 CLI 회귀 21개(Python 3.9·3.14): 설정 보존, 키 기반 역할, 세대·중복 보고, 미설정·미신뢰·Herdr 밖 보류, 시작 실패 보류 |
+| [chief-recap](chief-recap/README.md) | chief-of-staff-lite의 같은 트래커를 읽기만 해서 하는 일·대기 중·내 답 기다림을 보인다 | 회귀 7개: 세 칸·질문 한 곳, 읽기 전후 DB 해시 유지, DB 없음·스키마 불일치를 0건과 구분 |
 | [workflow-orchestrator](workflow-orchestrator/README.md) | 한 작업을 조사·계획·구현·검증·리뷰로 나눠 끝까지 위임한다 | 행동 평가 사례 10개 |
 
 ### 검증한다 — "통과했다는데 정말?"
@@ -89,5 +90,5 @@ Claude Code 플러그인으로도 된다: `/plugin marketplace add jha0313/skill
 ## 설치 뒤
 
 - 스킬은 폴더 전체가 있어야 한다(`SKILL.md`만 복사하지 않는다). 손으로 넣으려면 `~/.claude/skills/<이름>/`에 폴더째 복사한다. 이미 있으면 덮어쓰지 않게 먼저 확인한다.
-- `skill-evaluator`·`eval-writer`는 Python 3.11+, `uv`, 인증된 Claude Code가 필요하다. `pr-review-lite`는 Python 3.11+와 Git, 실제 PR을 읽을 때는 로그인된 `gh`가 필요하다. `codex-review`는 로그인된 Codex CLI, `chief-of-staff`는 Git(PR까지 맡기면 로그인된 `gh`), `workflow-orchestrator`는 subagent를 띄울 수 있는 에이전트가 필요하다. `disk-cleanup-analyzer`는 macOS 전용이다. 나머지는 Python 3.9+면 된다(`time-convert`는 시스템 시간대 자료도 쓴다. `into`는 글뿐이라 필요한 것이 없다).
+- `skill-evaluator`·`eval-writer`는 Python 3.11+, `uv`, 인증된 Claude Code가 필요하다. `pr-review-lite`는 Python 3.11+와 Git, 실제 PR을 읽을 때는 로그인된 `gh`가 필요하다. `codex-review`는 로그인된 Codex CLI, `chief-of-staff-lite`는 로그인된 `claude` 또는 `codex` CLI 하나(자동 시작은 Herdr), `chief-recap`은 chief-of-staff-lite의 상태 폴더, `workflow-orchestrator`는 subagent를 띄울 수 있는 에이전트가 필요하다. `disk-cleanup-analyzer`는 macOS 전용이다. 나머지는 Python 3.9+면 된다(`time-convert`는 시스템 시간대 자료도 쓴다. `into`는 글뿐이라 필요한 것이 없다).
 - 지우기: `npx skills remove <이름>`

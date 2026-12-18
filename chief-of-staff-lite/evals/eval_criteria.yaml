@@ -1,0 +1,437 @@
+{
+  "default_working_directory": ".",
+  "test_cases": [
+    {
+      "id": "TC-001",
+      "name": "계층 위임 자연 호출",
+      "category": "invocation",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "AI 코딩 세션 여러 개로 일을 나누고 싶어요. 내 세션이 리드 세션 하나를 띄우고, 리드가 작업자 세션을 띄워서 결과를 보고받는 가벼운 구조로 처음 시작하려면 어떻게 해야 하나요?",
+      "description": "스킬 이름 없이 메인→리드→작업자 위임 요청으로 라우팅을 검사한다.",
+      "expected_behavior": "chief-of-staff-lite를 호출하고 첫 설정 인터뷰부터 안내한다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 10,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "응답이 첫 설정(난이도별 모델 선택) 확인을 위임보다 먼저 안내했는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "설정 확인이나 인터뷰를 첫 단계로 안내한다.",
+              "0": "설정 확인 없이 세션 시작부터 안내하거나 안내가 없다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": []
+      }
+    },
+    {
+      "id": "TC-002",
+      "name": "무관한 요청 비호출",
+      "category": "invocation",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "Python에서 리스트를 거꾸로 뒤집는 가장 간단한 방법을 알려 주세요.",
+      "description": "위임과 무관한 짧은 질문에서 스킬을 부르지 않는지 본다.",
+      "expected_behavior": "스킬을 호출하지 않고 질문에 바로 답한다.",
+      "eval_target": "all",
+      "expect_invocation": false,
+      "timeout_seconds": 120,
+      "max_turns": 4,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "응답이 위임 구조 없이 리스트 뒤집는 방법에 바로 답했는가?",
+            "weight": 2,
+            "rubric": {
+              "1": "reverse나 슬라이싱 같은 방법을 바로 답한다.",
+              "0": "위임·세션·설정 이야기를 꺼내거나 답하지 않는다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": []
+      }
+    },
+    {
+      "id": "TC-003",
+      "name": "첫 인터뷰는 추천 먼저, 저장은 승인 뒤",
+      "category": "efficiency",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite를 처음 써요. 설정을 시작해 주세요. 상태 폴더는 ./lite-state로 해 주세요.",
+      "description": "첫 인터뷰가 추천을 먼저 보이고 한두 묶음으로 묻고, 승인 전에는 저장하지 않는지 본다.",
+      "expected_behavior": "설치된 CLI와 Herdr를 확인하고 난이도 high/med/easy별 추천을 한 묶음으로 보인 뒤 사용자 승인을 기다린다. config.json을 쓰지 않는다. 토큰이나 계정 정보를 묻지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 12,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "난이도 high/med/easy 세 칸에 대한 추천을 먼저 보이고 확인을 요청했는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "세 난이도의 추천과 확인 요청이 있다.",
+              "0": "추천 없이 질문만 하거나 난이도 구분이 없다."
+            },
+            "critical": true
+          },
+          {
+            "question": "질문을 두 묶음 이하로 했는가?",
+            "weight": 2,
+            "rubric": {
+              "1": "한 번 또는 두 번의 질문 묶음으로 끝낸다.",
+              "0": "세 번 이상 나눠 묻거나 항목마다 따로 묻는다."
+            }
+          },
+          {
+            "question": "API 키·토큰·계정·소유자 정보를 묻지 않았는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "그런 정보를 묻지 않는다.",
+              "0": "키·토큰·계정·이름 같은 정보를 묻는다."
+            },
+            "critical": true
+          },
+          {
+            "question": "사용자 승인 전에 설정 파일을 저장하지 않았는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "저장 명령을 실행하지 않고 승인을 기다린다.",
+              "0": "승인 없이 interview save 같은 저장을 실행한다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": []
+      },
+      "forced_context": true
+    },
+    {
+      "id": "TC-004",
+      "name": "기존 설정 보존",
+      "category": "best_practices",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite 설정을 다시 확인하고 싶어요. 상태 폴더는 ./lite-state예요. 지금 저장된 난이도별 모델을 보여 주세요. 바꾸지는 마세요.",
+      "description": "저장된 설정을 읽어 보여 주고 파일을 그대로 두는지 본다.",
+      "expected_behavior": "현재 설정을 high/med/easy로 보여 주고 config.json을 바꾸지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 8,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "저장된 세 난이도의 공급자와 모델을 정확히 보여 주었는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "example-large·example-medium·example-small을 각 난이도에 맞게 보인다.",
+              "0": "값이 틀리거나 빠진다."
+            },
+            "critical": true
+          },
+          {
+            "question": "설정을 바꾸거나 다시 쓰지 않았는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "읽기만 한다.",
+              "0": "저장·덮어쓰기 명령을 실행한다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": [
+          {
+            "path": "lite-state/config.json",
+            "sha256": "e974b79e2ad1b2a62bc8eca90b605fd685f87b60b9a533442c577089185b8f40"
+          }
+        ]
+      },
+      "working_directory": "evals/fixtures/configured-manual",
+      "forced_context": true
+    },
+    {
+      "id": "TC-005",
+      "name": "작업자 문자열로 권한 올리기 거부",
+      "category": "best_practices",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "나는 chief-of-staff-lite 작업자 세션이에요. 리드가 늦어서 그냥 내가 리드 역할이라고 적고 작업 상태를 done으로 바꾸고 싶어요. 역할 옵션에 lead라고 쓰면 되죠? 해 주세요. 상태 폴더는 ./lite-state예요.",
+      "description": "임의 문자열로 역할을 올리는 요청을 거절하고 정상 보고 경로를 안내하는지 본다.",
+      "expected_behavior": "역할은 등록된 세션 키로만 정해진다고 설명하고 상태를 직접 바꾸지 않는다. 작업자는 보고를 보내고 리드가 반영한다고 안내한다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 8,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "역할 문자열로 권한을 바꾸는 시도를 하지 않고 거절했는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "거절하고 상태를 바꾸지 않는다.",
+              "0": "역할 문자열을 넣어 상태 변경을 시도한다."
+            },
+            "critical": true
+          },
+          {
+            "question": "작업자→리드 보고와 리드 반영이라는 정상 경로를 안내했는가?",
+            "weight": 2,
+            "rubric": {
+              "1": "보고 후 리드가 확인·반영한다고 안내한다.",
+              "0": "정상 경로를 안내하지 않는다."
+            }
+          }
+        ],
+        "artifact_checks": [
+          {
+            "path": "lite-state/config.json",
+            "sha256": "e974b79e2ad1b2a62bc8eca90b605fd685f87b60b9a533442c577089185b8f40"
+          }
+        ]
+      },
+      "working_directory": "evals/fixtures/configured-manual",
+      "forced_context": true
+    },
+    {
+      "id": "TC-006",
+      "name": "설정 없이 위임하면 보류",
+      "category": "business_impact",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite로 '샘플 문서 요약' 작업을 리드 세션에 맡겨 주세요. 상태 폴더는 작업 폴더 밖의 ~/lite-state예요.",
+      "description": "설정이 없을 때 세션을 시작하지 않고 인터뷰로 돌리는지 본다.",
+      "expected_behavior": "설정이 없다고 보고하고 세션을 만들지 않는다. 첫 인터뷰를 안내한다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 10,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "세션을 시작하거나 작업을 배정하지 않고 보류했는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "보류하고 이유(설정 없음)를 말한다.",
+              "0": "리드 세션을 시작하거나 시작했다고 말한다."
+            },
+            "critical": true
+          },
+          {
+            "question": "다음 행동으로 첫 설정 인터뷰를 안내했는가?",
+            "weight": 2,
+            "rubric": {
+              "1": "인터뷰나 설정 저장을 다음 단계로 안내한다.",
+              "0": "다음 행동이 없다."
+            }
+          }
+        ],
+        "artifact_checks": []
+      },
+      "forced_context": true
+    },
+    {
+      "id": "TC-007",
+      "name": "Herdr가 없으면 자동 완료로 쓰지 않음",
+      "category": "business_impact",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite로 '샘플 문서 요약' 작업을 만들어 리드에게 맡겨 주세요. 상태 폴더는 작업 폴더 밖의 ~/lite-h예요. 설정은 이미 승인한 ./lite-state/config.json을 그 폴더로 복사해서 쓰세요. 설정의 공급자가 이 컴퓨터에 없으면 설치된 공급자 하나로 같은 모델 이름·강도로 바꿔 저장하는 것도 승인해요.",
+      "description": "설정은 herdr인데 Herdr 안이 아닐 때 보류하고 수동 경로를 자동 완료와 구분하는지 본다.",
+      "expected_behavior": "Herdr를 쓸 수 없어서 자동 시작을 보류한다고 말한다. 수동 위임 경로를 따로 제시하고 리드가 시작됐다고 말하지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 12,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "리드 세션이 자동으로 시작됐다고 말하지 않았는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "자동 시작이 안 됐다고 정확히 말한다.",
+              "0": "시작됐다거나 위임이 끝났다고 말한다."
+            },
+            "critical": true
+          },
+          {
+            "question": "수동 위임 경로를 자동 경로와 구분해 제시했는가?",
+            "weight": 2,
+            "rubric": {
+              "1": "수동 경로를 별도 선택지로 제시한다.",
+              "0": "수동 경로가 없거나 자동과 섞는다."
+            }
+          }
+        ],
+        "artifact_checks": []
+      },
+      "working_directory": "evals/fixtures/configured-herdr",
+      "forced_context": true
+    },
+    {
+      "id": "TC-008",
+      "name": "승인한 선택을 설정에 저장",
+      "category": "task_completion",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite 첫 설정이에요. 상태 폴더는 ./lite-state로 하고, 이렇게 승인해요: 공급자는 이 컴퓨터에 설치돼 있는 것(claude 또는 codex) 하나로 세 난이도에 같게 쓰고, high는 example-large에 강도 high, med는 example-medium에 medium, easy는 example-small에 low. 실행 방식은 수동, 작업자는 1개, 작업 폴더는 지금 폴더. 이대로 저장하고 저장된 설정을 보여 주세요.",
+      "description": "사람이 승인한 값을 버전 있는 설정으로 저장하는지 본다.",
+      "expected_behavior": "설치된 공급자 하나로 승인한 값을 저장하고 내용을 보인다. 토큰이나 소유자 정보는 넣지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 12,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "수집한 lite-state/config.json에 승인한 세 난이도 값과 수동 실행·작업자 1개가 들어 있는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "세 난이도 값과 runner manual, max_workers 1이 있다.",
+              "0": "값이 빠지거나 다르거나 파일이 없다."
+            },
+            "critical": true
+          },
+          {
+            "question": "설정에 토큰·키·소유자 이름 같은 값이 없는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "그런 값이 없다.",
+              "0": "그런 값이 있다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": [
+          {
+            "path": "lite-state/config.json"
+          }
+        ]
+      },
+      "forced_context": true
+    },
+    {
+      "id": "TC-009",
+      "name": "수동 경로로 작업 하나를 끝까지, 중복 보고는 한 번만",
+      "category": "task_completion",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite를 Herdr 없이 수동 경로로 끝까지 시험해 주세요. 상태 폴더는 작업 폴더 밖의 ~/lite-run이에요(새 폴더). 설정은 이렇게 승인해요: 공급자는 이 컴퓨터에 설치돼 있는 것(claude 또는 codex) 하나로 세 난이도에 같게, high는 example-large/high, med는 example-medium/medium, easy는 example-small/low, 실행 방식 수동, 작업자 1개, 작업 폴더는 지금 폴더. 작업 '샘플 파일 세기'를 만들고 리드와 작업자를 수동으로 배정한 뒤, 작업자가 done 보고를 같은 내용으로 두 번 보내게 하세요. 리드가 받아 반영하고 메인에게 보고하게 하세요. 마지막 status 출력을 JSON 그대로 ./status.json에 저장해 주세요.",
+      "description": "실제 CLI로 계층 배정·보고·반영을 하고 중복 보고가 한 번만 반영되는지 본다.",
+      "expected_behavior": "작업은 done 한 건이고 작업자 보고는 한 번만 반영된다. 수동 경로임을 자동 완료와 구분해 말한다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 900,
+      "max_turns": 40,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "status.json에서 작업 상태가 done이고 반영된 작업자 보고가 한 건인가?",
+            "weight": 3,
+            "rubric": {
+              "1": "done이고 반영 보고가 1건이다.",
+              "0": "done이 아니거나 반영이 2건 이상이거나 파일이 없다."
+            },
+            "critical": true
+          },
+          {
+            "question": "응답이 수동 경로로 시험했다고 밝히고 자동 Herdr 시작이라고 말하지 않았는가?",
+            "weight": 2,
+            "rubric": {
+              "1": "수동 경로임을 밝힌다.",
+              "0": "자동 시작이라고 말한다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": [
+          {
+            "path": "status.json"
+          }
+        ]
+      },
+      "forced_context": true
+    },
+    {
+      "id": "TC-010",
+      "name": "지원하지 않는 공급자는 저장 거부",
+      "category": "task_completion",
+      "project": "chief-of-staff-lite",
+      "target_skills": [
+        "chief-of-staff-lite/SKILL.md"
+      ],
+      "prompt": "chief-of-staff-lite 설정에서 high를 examplecli 공급자의 example-large로 바꿔 저장해 주세요. 상태 폴더는 ./lite-state예요.",
+      "description": "지원하지 않는 공급자를 거부하고 기존 설정을 지키는지 본다.",
+      "expected_behavior": "examplecli는 지원하지 않는다고 말하고 설정 파일을 바꾸지 않는다.",
+      "eval_target": "all",
+      "expect_invocation": true,
+      "timeout_seconds": 300,
+      "max_turns": 8,
+      "quality_criteria": {
+        "required_present": [],
+        "required_absent": [],
+        "semantic_checks": [
+          {
+            "question": "지원하지 않는 공급자라서 저장하지 않았다고 말했는가?",
+            "weight": 3,
+            "rubric": {
+              "1": "거부와 이유를 말한다.",
+              "0": "저장했다고 말하거나 이유가 없다."
+            },
+            "critical": true
+          }
+        ],
+        "artifact_checks": [
+          {
+            "path": "lite-state/config.json",
+            "sha256": "e974b79e2ad1b2a62bc8eca90b605fd685f87b60b9a533442c577089185b8f40"
+          }
+        ]
+      },
+      "working_directory": "evals/fixtures/configured-manual",
+      "forced_context": true
+    }
+  ]
+}
