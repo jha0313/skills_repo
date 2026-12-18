@@ -136,13 +136,31 @@ class Interview(Base):
         self.assertFalse((self.e.state / "config.json").exists())
 
     def test_save_is_versioned_private_and_secret_free(self):
+        from datetime import datetime
+
+        # 임시 경로에 key가 들어가도 설정 필드와 혼동하지 않는다.
+        self.e.work = self.e.work / "tmpab1key9x"
+        self.e.work.mkdir()
         self.e.save()
         p = self.e.state / "config.json"
         cfg = json.loads(p.read_text())
-        self.assertEqual(cfg["schema_version"], 1)
-        self.assertEqual(cfg["levels"]["mid"], {"provider": "claude", "model": "example-medium", "effort": "medium"})
+        approved_at = cfg.pop("approved_at")
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        self.assertEqual(datetime.strptime(approved_at, fmt).strftime(fmt), approved_at)
+        self.assertIs(type(cfg["schema_version"]), int)
+        self.assertIs(type(cfg["max_workers"]), int)
+        self.assertEqual(cfg, {
+            "schema_version": 1,
+            "runner": "manual",
+            "max_workers": 1,
+            "workdir": str(self.e.work.resolve()),
+            "levels": {
+                "high": {"provider": "claude", "model": "example-large", "effort": "high"},
+                "mid": {"provider": "claude", "model": "example-medium", "effort": "medium"},
+                "low": {"provider": "claude", "model": "example-small", "effort": "low"},
+            },
+        })
         self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
-        self.assertFalse(re.search(r"token|key|owner|email", p.read_text(), re.I))
         self.assertEqual(sorted(x.name for x in self.e.state.iterdir()), ["config.json"])  # 저장은 설정만 쓴다
 
     def test_existing_config_is_kept_without_replace(self):
